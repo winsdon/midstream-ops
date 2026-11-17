@@ -25,6 +25,10 @@ FROM ${NODE_IMAGE} AS frontend-builder
 
 WORKDIR /app/frontend
 
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ENV COREPACK_NPM_REGISTRY=${NPM_REGISTRY}
+ENV npm_config_registry=${NPM_REGISTRY}
+
 # pnpm 固定 v10：匹配 pnpm-lock.yaml 的 lockfileVersion 9.0
 RUN corepack enable && corepack prepare pnpm@10 --activate
 
