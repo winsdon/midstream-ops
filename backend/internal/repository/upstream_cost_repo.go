@@ -165,6 +165,43 @@ const actualCostExpr = `COALESCE(SUM(CASE WHEN p.self_operated THEN 0
 // 折算——两者要在同一张图上比较，混着单位画出来的「省了多少」是假的。
 const officialCostExpr = `COALESCE(SUM(c.official_cost * (` + rateExpr + `)),0)`
 
+// canonicalCostsSQL counts a real upstream key/day once across duplicate providers.
+// Raw observations remain available for audit. Require matching site, platform,
+// key ID, nonempty fingerprint and account mapping; missing identities stay separate.
+// Attribute to the explicitly linked provider, retaining the largest observations
+// so a stale collector or upstream log deletion cannot reduce recorded spending.
+// Monitoring status never excludes historical costs.
+const canonicalCostsSQL = `WITH observed_costs AS (
+	SELECT c.*, p.platform AS identity_platform, RTRIM(p.base_url, '/') AS identity_site,
+		CASE WHEN COALESCE(m.key_fingerprint, '') <> '' AND p.base_url <> ''
+			THEN m.key_fingerprint ELSE 'row:' || c.id::text END AS identity_key,
+		CASE WHEN pa.provider_id = c.provider_id THEN 0 ELSE 1 END AS ownership_rank
+	FROM upstream_key_costs c
+	JOIN providers p ON p.id = c.provider_id
+	LEFT JOIN upstream_key_map m ON m.provider_id = c.provider_id
+		AND m.upstream_key_id = c.upstream_key_id
+		AND m.account_id IS NOT DISTINCT FROM c.account_id
+	LEFT JOIN provider_accounts pa ON pa.account_id = c.account_id
+	WHERE c.usage_date >= ? AND c.usage_date <= ?
+), ranked_costs AS (
+	SELECT *,
+		MAX(actual_cost) OVER identity_window AS retained_actual_cost,
+		MAX(official_cost) OVER identity_window AS retained_official_cost,
+		MAX(requests) OVER identity_window AS retained_requests,
+		ROW_NUMBER() OVER (PARTITION BY identity_platform, identity_site, identity_key,
+			upstream_key_id, account_id, usage_date
+			ORDER BY ownership_rank, actual_cost DESC, provider_id) AS copy_rank
+	FROM observed_costs
+	WINDOW identity_window AS (PARTITION BY identity_platform, identity_site, identity_key,
+		upstream_key_id, account_id, usage_date)
+), canonical_costs AS (
+	SELECT id, provider_id, upstream_key_id, key_name, account_id, usage_date,
+		retained_actual_cost AS actual_cost, retained_official_cost AS official_cost,
+		retained_requests AS requests, synced_at
+	FROM ranked_costs WHERE copy_rank = 1
+)
+`
+
 // AccountCost 账号在查询区间内的真实成本汇总。
 type AccountCost struct {
 	AccountID    int64
@@ -176,11 +213,11 @@ type AccountCost struct {
 // 日期为闭区间的 YYYY-MM-DD。自营站实扣计 0，见 actualCostExpr。
 func (r *UpstreamCostRepo) CostByAccount(ctx context.Context, startDate, endDate string) (map[int64]AccountCost, error) {
 	// JOIN 而非 LEFT JOIN：provider_id 有 FK CASCADE，孤儿行不存在
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, canonicalCostsSQL+`
 		SELECT c.account_id, `+actualCostExpr+`, `+officialCostExpr+`
-		FROM upstream_key_costs c
+		FROM canonical_costs c
 		JOIN providers p ON p.id = c.provider_id
-		WHERE c.account_id IS NOT NULL AND c.usage_date >= ? AND c.usage_date <= ?
+		WHERE c.account_id IS NOT NULL
 		GROUP BY c.account_id`, startDate, endDate)
 	if err != nil {
 		return nil, err
@@ -207,11 +244,10 @@ type DailyCost struct {
 // CostByDay 返回 [startDate, endDate] 内按天汇总的真实成本（全部 key，含未匹配）。
 // 自营站实扣计 0，见 actualCostExpr。
 func (r *UpstreamCostRepo) CostByDay(ctx context.Context, startDate, endDate string) (map[string]DailyCost, error) {
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, canonicalCostsSQL+`
 		SELECT c.usage_date, `+actualCostExpr+`, `+officialCostExpr+`
-		FROM upstream_key_costs c
+		FROM canonical_costs c
 		JOIN providers p ON p.id = c.provider_id
-		WHERE c.usage_date >= ? AND c.usage_date <= ?
 		GROUP BY c.usage_date`, startDate, endDate)
 	if err != nil {
 		return nil, err
@@ -242,11 +278,10 @@ type ProviderCost struct {
 // 含未匹配到本站账号的 key，故供应商总额不等于其账号明细之和。
 // 自营站实扣计 0，见 actualCostExpr。
 func (r *UpstreamCostRepo) CostByProvider(ctx context.Context, startDate, endDate string) (map[int64]ProviderCost, error) {
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, canonicalCostsSQL+`
 		SELECT c.provider_id, `+actualCostExpr+`, `+officialCostExpr+`
-		FROM upstream_key_costs c
+		FROM canonical_costs c
 		JOIN providers p ON p.id = c.provider_id
-		WHERE c.usage_date >= ? AND c.usage_date <= ?
 		GROUP BY c.provider_id`, startDate, endDate)
 	if err != nil {
 		return nil, err
@@ -282,18 +317,18 @@ type KeyCostRow struct {
 // 同样折 CNY：明细之和要能对上统计页的站点合计，两处口径必须一致。
 // 这里不做自营剔除——本视图是「这个站的 key 各花了多少」，自营站也要看得见明细。
 func (r *UpstreamCostRepo) KeyCosts(ctx context.Context, providerID int64, startDate, endDate string) ([]KeyCostRow, error) {
-	rows, err := r.db.QueryContext(ctx, `
+	rows, err := r.db.QueryContext(ctx, canonicalCostsSQL+`
 		SELECT c.upstream_key_id, c.key_name, c.account_id,
 		       COALESCE(m.account_name,''), m.rate_multiplier,
 		       COALESCE(SUM(c.actual_cost * (`+rateExpr+`)),0),
 		       `+officialCostExpr+`
-		FROM upstream_key_costs c
+		FROM canonical_costs c
 		JOIN providers p ON p.id = c.provider_id
 		LEFT JOIN upstream_key_map m
 		       ON m.provider_id = c.provider_id AND m.upstream_key_id = c.upstream_key_id
-		WHERE c.provider_id = ? AND c.usage_date >= ? AND c.usage_date <= ?
+		WHERE c.provider_id = ?
 		GROUP BY c.upstream_key_id, c.key_name, c.account_id, m.account_name, m.rate_multiplier
-		ORDER BY 6 DESC`, providerID, startDate, endDate)
+		ORDER BY 6 DESC`, startDate, endDate, providerID)
 	if err != nil {
 		return nil, err
 	}
