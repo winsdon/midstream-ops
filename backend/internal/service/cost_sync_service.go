@@ -28,6 +28,7 @@ type CostSyncService struct {
 	newapiClient *NewAPIClient
 	tokens       *providerTokenManager
 	cfg          *config.Config
+	now          func() time.Time
 }
 
 // NewCostSyncService 创建 CostSyncService。
@@ -51,6 +52,7 @@ func NewCostSyncService(
 		newapiClient: newapiClient,
 		tokens:       newTokenManager(providerRepo, client, newapiClient),
 		cfg:          cfg,
+		now:          time.Now,
 	}
 }
 
@@ -106,10 +108,13 @@ func (s *CostSyncService) SyncOne(
 	fingerprints map[string]repository.AccountKeyFingerprint,
 	backfill bool,
 ) error {
+	// Freeze the accounting day before any network I/O. A slow fetch or retry
+	// may finish after midnight, but its values still belong to this window.
+	syncAt := s.now().In(s.cfg.Location)
 	state := repository.CostSyncState{ProviderID: p.ID}
 	prev, prevErr := s.SyncState(ctx, p.ID)
 
-	keys, usage, fetchErr := s.fetchKeysAndUsage(ctx, p)
+	keys, usage, fetchErr := s.fetchKeysAndUsage(ctx, p, syncAt)
 	// 用量部分失败时仍保存已获取的 key 映射与成功结果，失败项不补零。
 	if fetchErr != nil && len(keys) == 0 {
 		msg := truncate(fetchErr.Error(), 500)
@@ -122,7 +127,7 @@ func (s *CostSyncService) SyncOne(
 
 	mappings := make([]repository.UpstreamKeyMapping, 0, len(keys))
 	costs := make([]repository.UpstreamKeyCost, 0, len(keys))
-	today := time.Now().In(s.cfg.Location).Format("2006-01-02")
+	today := syncAt.Format("2006-01-02")
 
 	var matched int64
 	for _, k := range keys {
@@ -182,7 +187,7 @@ func (s *CostSyncService) SyncOne(
 		state.LastError = &msg
 	}
 
-	now := time.Now()
+	now := s.now()
 	if fetchErr == nil {
 		state.LastSyncedAt = &now
 	}
@@ -194,12 +199,12 @@ func (s *CostSyncService) SyncOne(
 		return saveErr
 	}
 
-	yesterday := time.Now().In(s.cfg.Location).AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := syncAt.AddDate(0, 0, -1).Format("2006-01-02")
 	switch {
 	case fetchErr != nil:
 		// key 列表不全时不回补，下轮重试
 	case backfill:
-		if err := s.backfillHistory(ctx, p, keys, mappings, backfillDays); err != nil {
+		if err := s.backfillHistory(ctx, p, keys, mappings, backfillDays, syncAt); err != nil {
 			// 回补失败不影响今日成本：记录告警，下轮重试
 			log.Printf("[cost-sync] 供应商 %s 历史回补失败（今日成本已写入）: %v", p.Name, err)
 		} else {
@@ -210,8 +215,8 @@ func (s *CostSyncService) SyncOne(
 	case prevErr == nil && (prev.FinalizedThrough != nil || prev.BackfilledAt != nil):
 		// 状态读失败时宁可这轮不补，也不按「从未终结」去满窗口重拉；
 		// 从未回补过的站由首次回补负责，这里不抢。
-		if days := catchUpWindow(prev.FinalizedThrough, time.Now().In(s.cfg.Location)); days > 0 {
-			if err := s.backfillHistory(ctx, p, keys, mappings, days); err != nil {
+		if days := catchUpWindow(prev.FinalizedThrough, syncAt); days > 0 {
+			if err := s.backfillHistory(ctx, p, keys, mappings, days, syncAt); err != nil {
 				log.Printf("[cost-sync] 供应商 %s 补齐近 %d 天成本失败，下轮重试: %v", p.Name, days, err)
 			} else {
 				state.FinalizedThrough = &yesterday
@@ -237,9 +242,10 @@ func (s *CostSyncService) backfillHistory(
 	keys []ProviderAPIKey,
 	mappings []repository.UpstreamKeyMapping,
 	days int,
+	asOf time.Time,
 ) error {
 	if p.Platform == "new-api" {
-		return s.backfillNewAPIHistory(ctx, p, keys, mappings, days)
+		return s.backfillNewAPIHistory(ctx, p, keys, mappings, days, asOf)
 	}
 	accByKey := make(map[int64]*int64, len(mappings))
 	for _, m := range mappings {
@@ -287,6 +293,7 @@ func (s *CostSyncService) backfillNewAPIHistory(
 	keys []ProviderAPIKey,
 	mappings []repository.UpstreamKeyMapping,
 	days int,
+	asOf time.Time,
 ) error {
 	s.configureNewAPILimit(p)
 	sess, err := s.tokens.ensure(ctx, p)
@@ -307,7 +314,7 @@ func (s *CostSyncService) backfillNewAPIHistory(
 		tokens = append(tokens, NewAPIToken{ID: key.ID, Name: key.Name, Group: group})
 	}
 
-	now := time.Now().In(s.cfg.Location)
+	now := asOf.In(s.cfg.Location)
 	for offset := days - 1; offset >= 0; offset-- {
 		day := now.AddDate(0, 0, -offset)
 		start, end := s.cfg.DayRange(day)
@@ -352,7 +359,7 @@ func (s *CostSyncService) backfillNewAPIHistory(
 // fetchKeys 只拉上游 key 列表（分组归集用，不打用量接口）。
 func (s *CostSyncService) fetchKeys(ctx context.Context, p *repository.Provider) ([]ProviderAPIKey, error) {
 	if p.Platform == "new-api" {
-		keys, _, err := s.fetchNewAPIKeysAndUsage(ctx, p)
+		keys, _, err := s.fetchNewAPIKeysAndUsage(ctx, p, s.now())
 		return keys, err
 	}
 	sess, err := s.tokens.ensure(ctx, p)
@@ -375,9 +382,9 @@ func (s *CostSyncService) fetchKeys(ctx context.Context, p *repository.Provider)
 }
 
 // fetchKeysAndUsage 拉取 key 列表与今日用量，含一次 401 重登。
-func (s *CostSyncService) fetchKeysAndUsage(ctx context.Context, p *repository.Provider) ([]ProviderAPIKey, map[int64]APIKeyUsage, error) {
+func (s *CostSyncService) fetchKeysAndUsage(ctx context.Context, p *repository.Provider, asOf time.Time) ([]ProviderAPIKey, map[int64]APIKeyUsage, error) {
 	if p.Platform == "new-api" {
-		return s.fetchNewAPIKeysAndUsage(ctx, p)
+		return s.fetchNewAPIKeysAndUsage(ctx, p, asOf)
 	}
 	keys, err := s.fetchKeys(ctx, p)
 	if err != nil {
@@ -399,17 +406,23 @@ func (s *CostSyncService) fetchKeysAndUsage(ctx context.Context, p *repository.P
 	if err != nil {
 		return nil, nil, err
 	}
+	// This endpoint returns an undated "today" value and may batch requests.
+	// Across midnight its rows can even span two days. Keep mappings but discard
+	// ambiguous costs; the next sync and dated history catch-up recover them.
+	if s.now().In(s.cfg.Location).Format("2006-01-02") != asOf.In(s.cfg.Location).Format("2006-01-02") {
+		return keys, nil, errors.New("上游今日用量查询跨过零点，日期不明确，本轮不写成本，等待下轮同步")
+	}
 	return keys, usage, nil
 }
 
-func (s *CostSyncService) fetchNewAPIKeysAndUsage(ctx context.Context, p *repository.Provider) ([]ProviderAPIKey, map[int64]APIKeyUsage, error) {
+func (s *CostSyncService) fetchNewAPIKeysAndUsage(ctx context.Context, p *repository.Provider, asOf time.Time) ([]ProviderAPIKey, map[int64]APIKeyUsage, error) {
 	s.configureNewAPILimit(p)
 	sess, err := s.tokens.ensure(ctx, p)
 	if err != nil {
 		return nil, nil, err
 	}
 	quotaPerUnit := s.newAPIQuotaPerUnit(ctx, p)
-	start, end := s.cfg.TodayRange()
+	start, end := s.cfg.DayRange(asOf)
 	stored := s.storedKeyFingerprints(ctx, p.ID)
 
 	fetch := func(auth NewAPIAuth) ([]ProviderAPIKey, map[int64]APIKeyUsage, error) {
