@@ -258,7 +258,7 @@ func TestSyncAllRespectsConcurrencyLimit(t *testing.T) {
 	var mu sync.Mutex
 	inFlight, peak := 0, 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/auth/login" {
+		if r.URL.Path == "/api/v1/usage/dashboard/stats" {
 			mu.Lock()
 			inFlight++
 			if inFlight > peak {
@@ -283,7 +283,13 @@ func TestSyncAllRespectsConcurrencyLimit(t *testing.T) {
 
 	const total = 12
 	for i := 0; i < total; i++ {
-		createProvider(t, repo, "site-"+string(rune('a'+i)), srv.URL)
+		p := createProvider(t, repo, "site-"+string(rune('a'+i)), srv.URL)
+		// Measure sync concurrency, not the intentional per-host password login
+		// throttle. All fixtures share one HTTP server, so supply valid sessions.
+		expires := time.Now().Add(time.Hour)
+		if err := repo.UpdateToken(context.Background(), p.ID, "tok", &expires); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	result, err := svc.SyncAll(context.Background())
