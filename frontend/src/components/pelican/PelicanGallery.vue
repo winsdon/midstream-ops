@@ -44,6 +44,10 @@
         tabindex="0"
         @click="openDetail(item.id)"
         @keydown.enter.prevent="openDetail(item.id)"
+        @mouseenter="hovered = item.id"
+        @mouseleave="unhover(item.id)"
+        @focusin="hovered = item.id"
+        @focusout="unhover(item.id)"
       >
         <header class="flex items-start justify-between gap-2 px-2.5 pt-2">
           <div class="min-w-0">
@@ -63,7 +67,7 @@
           />
         </header>
         <div class="relative mx-2 mt-1.5 aspect-[16/10] overflow-hidden rounded-lg border border-gray-100 bg-white dark:border-dark-700">
-          <PelicanPreview v-if="item.has_document" :id="item.id" :title="item.group_name" :fetch-result="api.detail" />
+          <PelicanPreview v-if="item.has_document" :id="item.id" :title="item.group_name" :fetch-result="api.detail" :play="hovered === item.id && !detail" />
           <div v-else class="flex h-full flex-col items-center justify-center gap-2 bg-gray-50 p-3 text-center text-xs text-gray-500 dark:bg-dark-900">
             <LoadingSpinner v-if="pelicanPending(item.status)" />
             <span>{{ t(`pelican.statuses.${item.status}`) }}</span>
@@ -141,6 +145,8 @@ const busy = ref(false)
 const error = ref('')
 const retryAccountID = ref(0)
 const retryKey = ref('')
+/** 悬停 / 聚焦中的卡片：只有它运行作品脚本；详情打开时背后的卡片一律不跑，算力留给详情。 */
+const hovered = ref(0)
 let version = 0
 let detailVersion = 0
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -171,6 +177,7 @@ function ownerTitle(item: PelicanResult) {
   const owner = ownerLabel(item)
   return owner ? `${item.group_name} · ${owner}` : item.group_name
 }
+function unhover(id: number) { if (hovered.value === id) hovered.value = 0 }
 function closeDetail() { detailVersion++; detail.value = null; retryKey.value = '' }
 function clearSelection() { selected.value = [] }
 function togglePage() {

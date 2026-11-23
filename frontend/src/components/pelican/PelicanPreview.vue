@@ -3,9 +3,10 @@
     <!--
       作品渲染在固定虚拟视口里，再整体等比缩放：固定像素尺寸的 HTML 也能整幅看到，
       且不会出现 iframe 自己的滚动条。缩放后多出来的余量用 left/top 居中。
+      sandbox 只在 iframe 导航时生效，切换脚本开关必须按 key 重建 iframe。
     -->
     <div v-if="visible && result?.output?.document && scale > 0" class="absolute" :style="frameStyle">
-      <DetectArtifactFrame :document="result.output.document" :kind="result.output.kind" :title="title" allow-scripts :interactive="interactive" fit />
+      <DetectArtifactFrame :key="scripts ? 'run' : 'still'" :document="result.output.document" :kind="result.output.kind" :title="title" :allow-scripts="scripts" :interactive="interactive" fit />
     </div>
     <div v-else class="flex h-full items-center justify-center p-5 text-sm text-gray-500">
       <button v-if="error" class="text-red-600" @click="load">{{ error }} · {{ t('pelican.reload') }}</button>
@@ -21,7 +22,11 @@ import DetectArtifactFrame from '@/components/detect/DetectArtifactFrame.vue'
 import { ARTIFACT_PREVIEW_VIEW } from '@/utils/detectArtifact'
 import { pelicanPreviewScale } from '@/utils/pelican'
 import type { PelicanResult } from '@/types/pelican'
-const props = defineProps<{ id: number; title: string; fetchResult: (id: number) => Promise<PelicanResult>; interactive?: boolean }>()
+/**
+ * play：缩略图是否运行作品脚本。一页十几个 JS 动画同时跑会把整页拖到十几帧，
+ * 所以缩略图默认只放 CSS / SMIL 动画，由外层在悬停时点亮一张；详情（interactive）始终运行。
+ */
+const props = defineProps<{ id: number; title: string; fetchResult: (id: number) => Promise<PelicanResult>; interactive?: boolean; play?: boolean }>()
 const { t } = useI18n()
 const host = ref<HTMLElement>()
 const visible = ref(false)
@@ -32,6 +37,7 @@ let observer: IntersectionObserver | undefined
 let resizer: ResizeObserver | undefined
 let version = 0
 const view = ARTIFACT_PREVIEW_VIEW
+const scripts = computed(() => !!(props.interactive || props.play))
 const scale = computed(() => pelicanPreviewScale(boxWidth.value, boxHeight.value, view))
 const frameStyle = computed(() => ({
   width: `${view.width}px`, height: `${view.height}px`,
