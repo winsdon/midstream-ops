@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"sub2api-account-monitor/internal/config"
+	"sub2api-account-monitor/internal/notify"
 	"sub2api-account-monitor/internal/pkg/response"
 	"sub2api-account-monitor/internal/repository"
 	"sub2api-account-monitor/internal/service"
@@ -64,7 +65,8 @@ type providerDTO struct {
 	ProbeEnabled       bool     `json:"probe_enabled"`
 	ProbeModel         *string  `json:"probe_model"`
 	IgnoreBalanceAlert bool     `json:"ignore_balance_alert"`
-	SelfOperated       bool     `json:"self_operated"` // 自营站：上游实扣不计入成本，改记运营成本
+	SelfOperated       bool     `json:"self_operated"`   // 自营站：上游实扣不计入成本，改记运营成本
+	NotifyChannels     []string `json:"notify_channels"` // 本站告警渠道；空 = 跟随全局
 	LastBalance        *float64 `json:"last_balance"`
 	LastBalanceAt      *string  `json:"last_balance_at"`
 	LastBalanceError   *string  `json:"last_balance_error"`
@@ -155,6 +157,7 @@ func toDTO(p *repository.Provider, accountCount int, loc *time.Location) provide
 		ProbeModel:          p.ProbeModel,
 		IgnoreBalanceAlert:  p.IgnoreBalanceAlert,
 		SelfOperated:        p.SelfOperated,
+		NotifyChannels:      p.NotifyChannels,
 		LastBalance:         p.LastBalance,
 		LastBalanceError:    p.LastBalanceError,
 		AccountCount:        accountCount,
@@ -230,6 +233,20 @@ type providerRequest struct {
 	ProbeModel          *string `json:"probe_model"`
 	IgnoreBalanceAlert  bool    `json:"ignore_balance_alert"`
 	SelfOperated        bool    `json:"self_operated"`
+	// NotifyChannels 不传（nil）：新建用默认飞书、编辑保持原值；传 [] = 跟随全局。
+	NotifyChannels *[]string `json:"notify_channels"`
+}
+
+// cleanNotifyChannels 规范化并校验请求里的渠道列表；nil 原样返回。
+func (r *providerRequest) cleanNotifyChannels() (*[]string, error) {
+	if r.NotifyChannels == nil {
+		return nil, nil
+	}
+	list := repository.CleanChannels(*r.NotifyChannels)
+	if err := notify.ValidateChannels(list); err != nil {
+		return nil, err
+	}
+	return &list, nil
 }
 
 var validBalanceTypes = map[string]bool{"sub2api": true, "manual": true, "none": true}
@@ -279,6 +296,15 @@ func (h *ProviderHandler) Create(c *gin.Context) {
 		response.BadRequest(c, msg)
 		return
 	}
+	channels, err := req.cleanNotifyChannels()
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	var createChannels []string
+	if channels != nil {
+		createChannels = *channels
+	}
 	name := strings.TrimSpace(req.Name)
 	if existing, _ := h.svc.Repo().GetByName(c.Request.Context(), name); existing != nil {
 		response.BadRequest(c, "供应商已存在: "+name)
@@ -317,6 +343,7 @@ func (h *ProviderHandler) Create(c *gin.Context) {
 		CostMaxConcurrency:  req.CostMaxConcurrency,
 		CostIntervalMS:      req.CostIntervalMS,
 		CostSyncPaused:      req.CostSyncPaused,
+		NotifyChannels:      createChannels,
 	})
 	if err != nil {
 		response.InternalError(c, "创建失败: "+err.Error())
@@ -360,6 +387,11 @@ func (h *ProviderHandler) Update(c *gin.Context) {
 		response.BadRequest(c, msg)
 		return
 	}
+	channels, err := req.cleanNotifyChannels()
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	p, err := h.svc.Repo().Update(c.Request.Context(), id, repository.UpdateParams{
 		Name:                strings.TrimSpace(req.Name),
 		Note:                req.Note,
@@ -381,6 +413,7 @@ func (h *ProviderHandler) Update(c *gin.Context) {
 		CostMaxConcurrency:  req.CostMaxConcurrency,
 		CostIntervalMS:      req.CostIntervalMS,
 		CostSyncPaused:      req.CostSyncPaused,
+		NotifyChannels:      channels,
 	})
 	if err != nil {
 		response.InternalError(c, "更新失败: "+err.Error())

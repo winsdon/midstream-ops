@@ -50,6 +50,7 @@ type customerDTO struct {
 	UserBalance                  *float64 `json:"user_balance"`
 	UserBalanceAt                *string  `json:"user_balance_at"`
 	BelowBalanceThreshold        bool     `json:"below_balance_threshold"`
+	NotifyChannels               []string `json:"notify_channels"`
 }
 
 // ledgerEntryDTO 台账分录输出。
@@ -98,6 +99,7 @@ func toCustomerDTO(c *repository.Customer, globalTh float64) customerDTO {
 		UserBalance:                  c.UserBalance,
 		UserBalanceAt:                fmtTimePtr(c.UserBalanceAt),
 		BelowBalanceThreshold:        c.BelowUserBalance(globalTh),
+		NotifyChannels:               c.NotifyChannels,
 	}
 }
 
@@ -244,6 +246,8 @@ type customerReq struct {
 	CreditLimit         float64 `json:"credit_limit"`
 	LowBalanceThreshold float64 `json:"low_balance_threshold"`
 	Status              string  `json:"status"`
+	// NotifyChannels 不传 = 不修改；[] = 跟随全局。
+	NotifyChannels *[]string `json:"notify_channels"`
 }
 
 func (r customerReq) toParams() repository.CustomerParams {
@@ -256,6 +260,7 @@ func (r customerReq) toParams() repository.CustomerParams {
 		CreditLimit:         r.CreditLimit,
 		LowBalanceThreshold: r.LowBalanceThreshold,
 		Status:              r.Status,
+		NotifyChannels:      r.NotifyChannels,
 	}
 }
 

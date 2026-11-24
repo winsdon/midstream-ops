@@ -43,7 +43,8 @@ func (h *SettingsHandler) GetStrategy(c *gin.Context) {
 
 // SaveStrategy PUT /settings/strategy
 func (h *SettingsHandler) SaveStrategy(c *gin.Context) {
-	var req service.StrategySettings
+	// 以当前值为底：旧前端不认识的新字段（如 balance_remind_hours）不会被清零。
+	req := h.svc.Strategy()
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "参数格式错误")
 		return
@@ -73,6 +74,16 @@ type notifyChannelsDTO struct {
 		ChatID      string `json:"chat_id"`
 		HasBotToken bool   `json:"has_bot_token"`
 	} `json:"telegram"`
+	Email struct {
+		Enabled     bool     `json:"enabled"`
+		Host        string   `json:"host"`
+		Port        int      `json:"port"`
+		Security    string   `json:"security"`
+		Username    string   `json:"username"`
+		From        string   `json:"from"`
+		To          []string `json:"to"`
+		HasPassword bool     `json:"has_password"`
+	} `json:"email"`
 }
 
 // GetChannels GET /settings/notify
@@ -88,6 +99,17 @@ func (h *SettingsHandler) GetChannels(c *gin.Context) {
 	dto.Telegram.Enabled = ch.Telegram.Enabled
 	dto.Telegram.ChatID = ch.Telegram.ChatID
 	dto.Telegram.HasBotToken = ch.Telegram.BotToken != ""
+	dto.Email.Enabled = ch.Email.Enabled
+	dto.Email.Host = ch.Email.Host
+	dto.Email.Port = ch.Email.Port
+	dto.Email.Security = ch.Email.Security
+	dto.Email.Username = ch.Email.Username
+	dto.Email.From = ch.Email.From
+	dto.Email.To = ch.Email.To
+	if dto.Email.To == nil {
+		dto.Email.To = []string{}
+	}
+	dto.Email.HasPassword = ch.Email.Password != ""
 	response.Success(c, dto)
 }
 
@@ -109,6 +131,16 @@ type notifyChannelsRequest struct {
 		BotToken *string `json:"bot_token"`
 		ChatID   string  `json:"chat_id"`
 	} `json:"telegram"`
+	Email struct {
+		Enabled  bool     `json:"enabled"`
+		Host     string   `json:"host"`
+		Port     int      `json:"port"`
+		Security string   `json:"security"`
+		Username string   `json:"username"`
+		Password *string  `json:"password"`
+		From     string   `json:"from"`
+		To       []string `json:"to"`
+	} `json:"email"`
 }
 
 // merge 把请求合并到现有配置（nil 凭据字段保留原值）。
@@ -131,6 +163,19 @@ func (r *notifyChannelsRequest) merge(cur notify.ChannelConfig) notify.ChannelCo
 	out.Telegram.BotToken = cur.Telegram.BotToken
 	if r.Telegram.BotToken != nil {
 		out.Telegram.BotToken = *r.Telegram.BotToken
+	}
+	out.Email = notify.EmailConfig{
+		Enabled:  r.Email.Enabled,
+		Host:     strings.TrimSpace(r.Email.Host),
+		Port:     r.Email.Port,
+		Security: r.Email.Security,
+		Username: strings.TrimSpace(r.Email.Username),
+		Password: cur.Email.Password,
+		From:     strings.TrimSpace(r.Email.From),
+		To:       r.Email.To,
+	}
+	if r.Email.Password != nil {
+		out.Email.Password = *r.Email.Password
 	}
 	return out
 }
@@ -160,7 +205,7 @@ type testNotifyRequest struct {
 func (h *SettingsHandler) TestChannel(c *gin.Context) {
 	var req testNotifyRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "channel 必填（dingtalk|feishu|telegram）")
+		response.BadRequest(c, "channel 必填（dingtalk|feishu|telegram|email）")
 		return
 	}
 	n := notify.BuildOne(req.Channel, h.svc.Channels())
@@ -170,9 +215,12 @@ func (h *SettingsHandler) TestChannel(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
 	defer cancel()
+	// 测试消息按卡片发：运营能直接看到正式告警的样子（标题配色、按钮）。
 	if err := n.Send(ctx, notify.Message{
 		Title: "测试通知",
 		Text:  "这是一条来自 sub2api-monitor 的测试消息，收到即配置成功。",
+		Level: notify.LevelInfo,
+		Links: testNotifyLinks(h.svc.Strategy().ConsoleURL),
 	}); err != nil {
 		response.Success(c, gin.H{"ok": false, "error": err.Error()})
 		return
@@ -180,7 +228,15 @@ func (h *SettingsHandler) TestChannel(c *gin.Context) {
 	response.Success(c, gin.H{"ok": true})
 }
 
-// statusPushGroupDTO 分组排除勾选项。
+// testNotifyLinks 测试消息的示例按钮：配置了监控后台地址就链到后台首页。
+func testNotifyLinks(consoleURL string) []notify.Link {
+	if consoleURL == "" {
+		return nil
+	}
+	return []notify.Link{{Text: "打开监控后台", URL: consoleURL}}
+}
+
+// statusPushGroupDTO 推送分组勾选项。
 type statusPushGroupDTO struct {
 	ID             int64   `json:"id"`
 	Name           string  `json:"name"`
@@ -190,17 +246,18 @@ type statusPushGroupDTO struct {
 
 // statusPushDTO GET /settings/status-push 的响应体。
 //
-// 一次返回设置 + 可排除分组 + 上次推送结果：设置页只需要一个请求就能画完，
+// 一次返回设置 + 可选分组 + 上次推送结果：设置页只需要一个请求就能画完，
 // 三个数据源都在同一个服务里，拆成三个接口只会多两次往返和三个 loading 态。
 type statusPushDTO struct {
 	Settings service.StatusPushSettings `json:"settings"`
 	// TargetChatIDs 与 settings.chat_ids 同值，单独给一份是因为前端表单直接用它渲染。
 	TargetChatIDs []string `json:"target_chat_ids"`
 	// AvailableGroups 可推送的公开分组（active 且非专属，按后台 sort_order 排）。
-	// 刻意不滤掉「已排除」的组，否则运营取消勾选的入口就消失了。
+	// 刻意不滤掉「未勾选」的组，否则运营勾选的入口就消失了。
 	AvailableGroups []statusPushGroupDTO `json:"available_groups"`
-	// ExcludedGroupIDs 当前排除集（与 settings 同值，前端直接用）。
-	ExcludedGroupIDs []int64 `json:"excluded_group_ids"`
+	// IncludedGroupIDs 当前推送范围（勾选集）。老配置只有排除集时由后端换算，
+	// 前端只认这一份。
+	IncludedGroupIDs []int64 `json:"included_group_ids"`
 	// TelegramBotTokenSet 报告 Bot Token 是否已配置（不下发 token 本身）。
 	TelegramBotTokenSet bool                      `json:"telegram_bot_token_set"`
 	LastPush            *service.StatusPushResult `json:"last_push"`
@@ -214,7 +271,7 @@ func (h *SettingsHandler) GetStatusPush(c *gin.Context) {
 	dto := statusPushDTO{
 		Settings:            st,
 		TargetChatIDs:       st.ChatIDs,
-		ExcludedGroupIDs:    st.ExcludedGroupIDs,
+		IncludedGroupIDs:    st.EffectiveIncludedIDs(nil),
 		TelegramBotTokenSet: h.svc.Channels().Telegram.BotToken != "",
 		IntervalOptions:     service.StatusPushIntervalOptions,
 		WindowOptions:       service.StatusPushWindowOptions,
@@ -233,6 +290,7 @@ func (h *SettingsHandler) GetStatusPush(c *gin.Context) {
 			response.InternalError(c, "读取分组失败: "+err.Error())
 			return
 		}
+		dto.IncludedGroupIDs = st.EffectiveIncludedIDs(groups)
 		dto.AvailableGroups = make([]statusPushGroupDTO, 0, len(groups))
 		for _, g := range groups {
 			dto.AvailableGroups = append(dto.AvailableGroups, statusPushGroupDTO{
@@ -251,7 +309,8 @@ func (h *SettingsHandler) GetStatusPush(c *gin.Context) {
 // SaveStatusPush PUT /settings/status-push
 // chat_id 格式在保存时就校验：等整点推送失败可能要半小时后才发现。
 func (h *SettingsHandler) SaveStatusPush(c *gin.Context) {
-	var req service.StatusPushSettings
+	// 以当前值为底：请求里没带的字段（如旧前端不认识的底部文案）保持原样。
+	req := h.svc.StatusPush()
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "参数格式错误")
 		return
@@ -268,7 +327,7 @@ func (h *SettingsHandler) SaveStatusPush(c *gin.Context) {
 	response.Success(c, st)
 }
 
-// PreviewStatusPush GET /settings/status-push/preview?window_minutes=&excluded_group_ids=
+// PreviewStatusPush GET /settings/status-push/preview?window_minutes=&included_group_ids=
 //
 // 直接输出 image/png 而不是 JSON envelope：前端把它塞进 <img> / createObjectURL，
 // 包一层 base64 会白白多 33% 体积和一次解码。
@@ -295,15 +354,15 @@ func (h *SettingsHandler) PreviewStatusPush(c *gin.Context) {
 			override.WindowMinutes = &n
 		}
 	}
-	// 空串是合法的「本次预览不排除任何分组」，因此用 GetQuery 区分「没传」与「传空」。
-	if raw, ok := c.GetQuery("excluded_group_ids"); ok {
+	// 空串是合法的「本次预览一个分组都不选」，因此用 GetQuery 区分「没传」与「传空」。
+	if raw, ok := c.GetQuery("included_group_ids"); ok {
 		ids := []int64{}
 		for _, part := range strings.Split(raw, ",") {
 			if v, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {
 				ids = append(ids, v)
 			}
 		}
-		override.ExcludedGroupIDs = &ids
+		override.IncludedGroupIDs = &ids
 	}
 
 	png, err := h.statusPush.Preview(ctx, override)

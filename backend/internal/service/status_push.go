@@ -47,13 +47,38 @@ const statusPushTimeout = 2 * time.Minute
 
 // StatusPushSettings 渠道状态图定时推送配置（settings 中 status_push 域的 JSON 结构）。
 type StatusPushSettings struct {
-	Enabled          bool     `json:"enabled"`
-	IntervalMinutes  int      `json:"interval_minutes"`
-	WindowMinutes    int      `json:"window_minutes"`
-	ChatIDs          []string `json:"chat_ids"`
-	ExcludedGroupIDs []int64  `json:"excluded_group_ids"`
-	Title            string   `json:"title"`
+	Enabled         bool     `json:"enabled"`
+	IntervalMinutes int      `json:"interval_minutes"`
+	WindowMinutes   int      `json:"window_minutes"`
+	ChatIDs         []string `json:"chat_ids"`
+	// IncludedGroupIDs 推送哪些分组（白名单，勾选了才推）。
+	//
+	// nil 表示升级前的老配置：当时只存了排除集，此时沿用「全部公开分组减去
+	// ExcludedGroupIDs」，保证升级后群里的图不变；运营在设置页保存一次即转成白名单。
+	// 刻意不在启动时做一次性迁移：那要求启动时远端库可用，而这里懒迁移零依赖。
+	IncludedGroupIDs []int64 `json:"included_group_ids"`
+	// ExcludedGroupIDs 仅用于读取老配置，白名单生效后恒为空。
+	ExcludedGroupIDs []int64 `json:"excluded_group_ids"`
+	Title            string  `json:"title"`
+	// FooterOK 所选分组窗口内全部正常时的底部文案；FooterDegraded 有异常时的文案。
+	// 为空时用默认文案。
+	FooterOK       string `json:"footer_ok"`
+	FooterDegraded string `json:"footer_degraded"`
 }
+
+// 底部文案默认值。「今日全程未中断」是对客户的承诺，只在所选分组窗口内全部
+// 正常时才说（见 boardHealthy）；否则换成不含该承诺的稳妥文案。
+const (
+	DefaultStatusPushFooterOK       = "SupeAi 今日全程未中断，安心接入，持续稳定。护航你每一刻都在赚钱，从来不是口号，而是 SupeAi 每天的行动。"
+	DefaultStatusPushFooterDegraded = "SupeAi 安心接入，持续稳定。护航你每一刻都在赚钱，从来不是口号，而是 SupeAi 每天的行动。"
+)
+
+// statusPushMaxFooterRunes 底部文案上限（按 rune）。与标题同理：caption 有 1024 字符
+// 硬限制，超了所有群一起发送失败。图上超宽只会被截断加省略号，caption 里是全文。
+const statusPushMaxFooterRunes = 120
+
+// statusPushFooterIcon 只放在 caption 里：图片字体是 GB2312 子集，画不出 emoji。
+const statusPushFooterIcon = "🛡 "
 
 // normalize 填充默认值、夹紧非法档位、清理 chat_id 列表。
 func (s *StatusPushSettings) normalize() {
@@ -64,14 +89,80 @@ func (s *StatusPushSettings) normalize() {
 		s.WindowMinutes = statusPushWindowMinutesDefault
 	}
 	s.ChatIDs = cleanChatIDs(s.ChatIDs)
-	if s.ExcludedGroupIDs == nil {
+	if s.ExcludedGroupIDs == nil || s.IncludedGroupIDs != nil {
+		// 白名单生效后排除集不再有意义，清空以免两份配置互相打架。
 		s.ExcludedGroupIDs = []int64{}
 	}
+	s.FooterOK = normalizeFooter(s.FooterOK, DefaultStatusPushFooterOK)
+	s.FooterDegraded = normalizeFooter(s.FooterDegraded, DefaultStatusPushFooterDegraded)
 	if strings.TrimSpace(s.Title) == "" {
 		s.Title = defaultStatusPushTitle
 	} else {
 		s.Title = truncateRunes(strings.TrimSpace(s.Title), statusPushMaxTitleRunes)
 	}
+}
+
+func normalizeFooter(v, def string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return def
+	}
+	return truncateRunes(v, statusPushMaxFooterRunes)
+}
+
+// includes 返回「分组是否在推送范围内」的判定函数，口径见 IncludedGroupIDs。
+func (s StatusPushSettings) includes() func(id int64) bool {
+	if s.IncludedGroupIDs != nil {
+		set := make(map[int64]bool, len(s.IncludedGroupIDs))
+		for _, id := range s.IncludedGroupIDs {
+			set[id] = true
+		}
+		return func(id int64) bool { return set[id] }
+	}
+	skip := make(map[int64]bool, len(s.ExcludedGroupIDs))
+	for _, id := range s.ExcludedGroupIDs {
+		skip[id] = true
+	}
+	return func(id int64) bool { return !skip[id] }
+}
+
+// EffectiveIncludedIDs 当前推送范围内的分组 id（按 groups 的顺序）。
+// 老配置（IncludedGroupIDs 为 nil）会按排除集换算出来，设置页据此画出勾选状态，
+// 运营保存一次就落成白名单。
+func (s StatusPushSettings) EffectiveIncludedIDs(groups []repository.PGGroup) []int64 {
+	if s.IncludedGroupIDs != nil {
+		return s.IncludedGroupIDs
+	}
+	include := s.includes()
+	out := []int64{}
+	for _, g := range publicStatusGroups(groups, nil) {
+		if include(g.ID) {
+			out = append(out, g.ID)
+		}
+	}
+	return out
+}
+
+// footer 按看板是否全部正常选底部文案。
+func (s StatusPushSettings) footer(healthy bool) string {
+	if healthy {
+		return s.FooterOK
+	}
+	return s.FooterDegraded
+}
+
+// imageFooter 去掉字体画不出的字符，用于图上：辅助平面字符（绝大多数 emoji）、
+// 杂项符号与装饰符号区（☀ ✅ ✨ 这类 BMP 内的 emoji）、变体选择符与零宽连接符。
+// 图片字体是 GB2312 子集，这些画出来只会是豆腐块。
+func imageFooter(text string) string {
+	var b strings.Builder
+	for _, r := range text {
+		if r > 0xFFFF || (r >= 0x2600 && r <= 0x27BF) || r == 0xFE0F || r == 0x200D {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // statusPushMaxTitleRunes 标题最大字符数（按 rune 计）。
@@ -109,8 +200,11 @@ func defaultStatusPush() StatusPushSettings {
 		IntervalMinutes:  60,
 		WindowMinutes:    statusPushWindowMinutesDefault,
 		ChatIDs:          []string{},
+		IncludedGroupIDs: []int64{},
 		ExcludedGroupIDs: []int64{},
 		Title:            defaultStatusPushTitle,
+		FooterOK:         DefaultStatusPushFooterOK,
+		FooterDegraded:   DefaultStatusPushFooterDegraded,
 	}
 }
 
@@ -333,10 +427,10 @@ func (s *StatusPushService) runScheduled() {
 // StatusPushPreviewOverride 只用于预览：让「还没保存的改动」也能出图。
 //
 // 字段用指针区分「未指定」（nil → 用已保存的设置）与「显式指定为空」
-// （ExcludedGroupIDs 指向空切片 = 本次预览不排除任何分组）。
+// （IncludedGroupIDs 指向空切片 = 本次预览一个分组都不选）。
 type StatusPushPreviewOverride struct {
 	WindowMinutes    *int
-	ExcludedGroupIDs *[]int64
+	IncludedGroupIDs *[]int64
 }
 
 // Preview 用给定设置渲染一张图，不发送。
@@ -352,14 +446,14 @@ func (s *StatusPushService) Preview(ctx context.Context, override StatusPushPrev
 		// 免得预览出一个真实设置里永远不会出现的窗口。
 		st.normalize()
 	}
-	if override.ExcludedGroupIDs != nil {
-		st.ExcludedGroupIDs = *override.ExcludedGroupIDs
+	if override.IncludedGroupIDs != nil {
+		st.IncludedGroupIDs = *override.IncludedGroupIDs
 	}
-	board, _, _, err := s.buildBoard(ctx, st)
+	out, err := s.buildBoard(ctx, st)
 	if err != nil {
 		return nil, err
 	}
-	return statusimg.Render(board)
+	return statusimg.Render(out.board)
 }
 
 // PushNow 立即推送一次（设置页的「立即推送测试」，忽略 enabled 开关）。
@@ -391,8 +485,8 @@ func (s *StatusPushService) LastPush() *StatusPushResult {
 }
 
 // PublicGroups 返回可推送的公开分组（active 且非专属，已按 sort_order 排）。
-// 设置页的排除勾选列表用它 —— 这里**不**应用当前排除集，否则被排除的组会从
-// 列表里消失，运营再也无法取消勾选。
+// 设置页的勾选列表用它 —— 这里**不**应用当前勾选集，否则没勾的组会从
+// 列表里消失，运营再也无法勾上。
 func (s *StatusPushService) PublicGroups(ctx context.Context) ([]repository.PGGroup, error) {
 	groups, err := s.pg.ListGroups(ctx)
 	if err != nil {
@@ -424,14 +518,21 @@ func (s *StatusPushService) push(ctx context.Context, st StatusPushSettings, sou
 		log.Printf("[status-push] %s推送失败: %s", source, res.Error)
 		return res
 	}
+	if st.IncludedGroupIDs != nil && len(st.IncludedGroupIDs) == 0 {
+		res.Error = "未选择推送分组，请在「推送分组」里勾选要推送的渠道"
+		s.record(&res)
+		log.Printf("[status-push] %s推送失败: %s", source, res.Error)
+		return res
+	}
 
-	board, total, truncated, err := s.buildBoard(ctx, st)
+	out, err := s.buildBoard(ctx, st)
 	if err != nil {
 		res.Error = err.Error()
 		s.record(&res)
 		log.Printf("[status-push] %s推送失败: %v", source, err)
 		return res
 	}
+	board := out.board
 	res.Groups = len(board.Cards)
 
 	png, err := statusimg.Render(board)
@@ -444,9 +545,10 @@ func (s *StatusPushService) push(ctx context.Context, st StatusPushSettings, sou
 
 	// caption 里带上「图不全」的实情：图上的说明行可能被小屏缩略图盖住，
 	// 而消息正文是必然可见的那一面。caption 有 1024 字符，放得下。
-	caption := statusPushCaption(st.Title, len(board.Cards), time.Duration(st.WindowMinutes)*time.Minute, DefaultIgnoredStatusCodes)
-	if truncated {
-		caption += fmt.Sprintf("\n（公开渠道共 %d 个，图仅显示前 %d 个）", total, statusPushMaxCards)
+	caption := statusPushFooterIcon + out.footer + "\n" +
+		statusPushCaption(st.Title, len(board.Cards), time.Duration(st.WindowMinutes)*time.Minute, DefaultIgnoredStatusCodes)
+	if out.truncated {
+		caption += fmt.Sprintf("\n（所选渠道共 %d 个，图仅显示请求量最大的前 %d 个）", out.total, statusPushMaxCards)
 	}
 	res.Results = make([]StatusPushChatResult, 0, len(st.ChatIDs))
 	for _, chatID := range st.ChatIDs {
@@ -478,11 +580,16 @@ func (s *StatusPushService) record(res *StatusPushResult) {
 	s.mu.Unlock()
 }
 
+// statusPushBoard buildBoard 的产出：看板 + caption 需要、但看板里拿不到的信息。
+type statusPushBoard struct {
+	board     statusimg.Board
+	total     int    // 裁剪前的所选分组数（caption 要写出「共 N 个」）
+	truncated bool   // 是否裁剪过
+	footer    string // 本次选中的底部文案（原文，含 emoji）
+}
+
 // buildBoard 取数 + 组装出看板视图模型。
-//
-// 返回公开分组总数（裁剪前）与「是否裁剪过」：caption 要写出「共 N 个」，
-// 而 board.Cards 已经被截短，光看它拿不到真实总数。
-func (s *StatusPushService) buildBoard(ctx context.Context, st StatusPushSettings) (statusimg.Board, int, bool, error) {
+func (s *StatusPushService) buildBoard(ctx context.Context, st StatusPushSettings) (statusPushBoard, error) {
 	window := time.Duration(st.WindowMinutes) * time.Minute
 	// 与 buildStatusBoard 内部完全一致地推导 since：那边的分桶下标是
 	// (bucket - since) / block，origin 必须与它逐秒对齐，否则整张图的色块
@@ -492,28 +599,29 @@ func (s *StatusPushService) buildBoard(ctx context.Context, st StatusPushSetting
 
 	groups, err := s.pg.ListGroups(ctx)
 	if err != nil {
-		return statusimg.Board{}, 0, false, fmt.Errorf("读取分组失败: %w", err)
+		return statusPushBoard{}, fmt.Errorf("读取分组失败: %w", err)
 	}
 	points, err := s.pg.GroupStatusTimeline(ctx, since, window/statusBlockCount, DefaultIgnoredStatusCodes)
 	if err != nil {
-		return statusimg.Board{}, 0, false, fmt.Errorf("读取分组状态时间线失败: %w", err)
+		return statusPushBoard{}, fmt.Errorf("读取分组状态时间线失败: %w", err)
 	}
 
-	board := buildStatusBoard(groups, points, st.ExcludedGroupIDs, now, window)
+	board := buildStatusBoard(groups, points, st.includes(), now, window)
 
 	// Telegram sendPhoto 的硬限制是「宽 + 高 ≤ 10000」（本站固定宽 1280）。
 	// 每张卡约占 254px 高、每行 2 张，40 张约 5294px（宽高比 4.1:1）安全；
-	// 超过约 66 个公开分组时整图会被 Telegram 直接拒收，且报错与分组数毫无关系。
+	// 超过约 66 个分组时整图会被 Telegram 直接拒收，且报错与分组数毫无关系。
 	// 所以在这里截断，并把「不全」这件事同时写进图上的独立一行与 caption ——
 	// 悄悄少发几个分组比整张图发不出去更难发现，而截断只发生在一处就够。
+	// 卡片已按请求量降序，截掉的是请求量最小的那批。
 	//
 	// 【为什么不改写 Summary】Summary 只占画布右半边（约 624px），
 	// 「共 70 个，图仅显示前 64」会被渲染层按宽度截掉关键数字，
 	// 恰好让「悄悄少发」在客户可见面上依然成立。
-	total := visibleCardCount(groups, st)
+	total := len(board.Cards)
 	truncated := total > statusPushMaxCards
 	if truncated {
-		log.Printf("[status-push] 公开分组 %d 个，超过单图上限 %d，只画前 %d 个（其余请在设置里排除）",
+		log.Printf("[status-push] 所选分组 %d 个，超过单图上限 %d，只画请求量最大的前 %d 个",
 			total, statusPushMaxCards, statusPushMaxCards)
 		board.Cards = board.Cards[:statusPushMaxCards]
 		board.Truncated = truncationNotice(total, statusPushMaxCards)
@@ -522,8 +630,10 @@ func (s *StatusPushService) buildBoard(ctx context.Context, st StatusPushSetting
 	if t := strings.TrimSpace(st.Title); t != "" {
 		board.Title = truncateRunes(t, statusPushMaxTitleRunes)
 	}
-	board.Note = fmt.Sprintf("每块 %s · SLA 排除业务限制与忽略状态码 · 与稳定性页同口径", blockDurationText(window))
-	return board, total, truncated, nil
+	// 健康判定只看图上画出来的卡片：文案是在描述这张图。
+	footer := st.footer(boardHealthy(board.Cards))
+	board.Note = imageFooter(footer)
+	return statusPushBoard{board: board, total: total, truncated: truncated, footer: footer}, nil
 }
 
 // statusPushMaxCards 单图的卡片数上限。
@@ -540,26 +650,16 @@ var statusPushMaxCards = statusimg.MaxCardsForSafeHeight()
 // 一旦写长了就会被渲染层截掉关键数字，而「共几个 / 显示了几个」恰恰是唯一
 // 能让看图的人察觉「图不全」的信息。statusimg 的测试会按真实字体量它的宽度。
 func truncationNotice(total, shown int) string {
-	return fmt.Sprintf("共 %d 个渠道，图中仅显示前 %d 个（其余请在上方排除列表里去掉）", total, shown)
+	return fmt.Sprintf("共 %d 个渠道，图中仅显示请求量最大的前 %d 个（可在推送分组里少勾几个）", total, shown)
 }
 
-// visibleCardCount 复算一次公开分组数，用于超额时的说明文案。
-func visibleCardCount(groups []repository.PGGroup, st StatusPushSettings) int {
-	return len(publicStatusGroups(groups, st.ExcludedGroupIDs))
-}
-
-// publicStatusGroups 过滤出公开分组并保持输入顺序（ListGroups 已按 sort_order 排）。
-//
-// 顺序刻意不在这里重排：分组顺序是 sub2api 后台的属性，不是本功能的偏好；
-// 复制一份排序规则必然和后台漂移。
-func publicStatusGroups(groups []repository.PGGroup, excluded []int64) []repository.PGGroup {
-	skip := make(map[int64]bool, len(excluded))
-	for _, id := range excluded {
-		skip[id] = true
-	}
+// publicStatusGroups 过滤出公开分组（再按 include 收窄，nil = 全部公开分组），
+// 保持输入顺序（ListGroups 已按 sort_order 排）。最终展示顺序由 buildStatusBoard
+// 按请求量重排，sort_order 只作为请求量相同时的次序。
+func publicStatusGroups(groups []repository.PGGroup, include func(id int64) bool) []repository.PGGroup {
 	out := make([]repository.PGGroup, 0, len(groups))
 	for _, g := range groups {
-		if g.Status != "active" || g.IsExclusive || skip[g.ID] {
+		if g.Status != "active" || g.IsExclusive || (include != nil && !include(g.ID)) {
 			continue
 		}
 		out = append(out, g)

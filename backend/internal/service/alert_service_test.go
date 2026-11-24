@@ -1,7 +1,11 @@
 package service
 
 import (
+	"context"
+	"errors"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -9,25 +13,45 @@ import (
 	"sub2api-account-monitor/internal/repository"
 )
 
-// newTestAlertService 构造无外部依赖的 AlertService：
-// 渠道配置为空，Manager 的 notifiers 为空列表，send 是安全的空操作。
-func newTestAlertService(st StrategySettings) *AlertService {
-	return &AlertService{
-		settings:  &SettingsService{strategy: st},
-		notifier:  notify.NewManager(notify.ChannelConfig{}),
-		lastAlert: make(map[int64]time.Time),
-	}
+// fakeAlertStore 记录锁存写入，按 CAS 语义模拟库。
+type fakeAlertStore struct {
+	mu     sync.Mutex
+	state  map[int64]*time.Time
+	writes []*time.Time
+	err    error
 }
 
-// TestHandleSyncOutcomeBalanceAlert 断言告警是否触发。
-//
-// 判据用 lastAlert 而非拦截通知：写入 lastAlert 是「决定发送」这一决策的
-// 确定性副作用，且发生在异步 send 之前，不受 goroutine 时序影响。
+func (f *fakeAlertStore) SwapBalanceAlertAt(_ context.Context, id int64, prev, next *time.Time) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return false, f.err
+	}
+	cur := f.state[id]
+	if (cur == nil) != (prev == nil) || (cur != nil && !cur.Equal(*prev)) {
+		return false, nil
+	}
+	f.state[id] = next
+	f.writes = append(f.writes, next)
+	return true, nil
+}
+
+// newTestAlertService 构造无外部依赖的 AlertService：渠道配置为空，send 是安全的空操作。
+// 判据看锁存写入：写锁存是「决定发送」的确定性副作用，且发生在异步 send 之前。
+func newTestAlertService(st StrategySettings, store *fakeAlertStore, now time.Time) *AlertService {
+	a := NewAlertService(&SettingsService{strategy: st}, notify.NewManager(notify.ChannelConfig{}), store)
+	a.now = func() time.Time { return now }
+	return a
+}
+
+func newFakeStore() *fakeAlertStore { return &fakeAlertStore{state: map[int64]*time.Time{}} }
+
 func TestHandleSyncOutcomeBalanceAlert(t *testing.T) {
 	strategy := StrategySettings{
 		BalanceAlertEnabled:     true,
 		BalanceNotifyChannels:   []string{"dingtalk"},
 		DefaultBalanceThreshold: 100,
+		BalanceRemindHours:      24,
 	}
 	balance := func(v float64) *float64 { return &v }
 
@@ -37,46 +61,149 @@ func TestHandleSyncOutcomeBalanceAlert(t *testing.T) {
 		balance   *float64
 		wantAlert bool
 	}{
-		{
-			name:      "跌破阈值触发告警",
-			provider:  &repository.Provider{ID: 1, Name: "walk", RechargeRate: 1},
-			balance:   balance(50),
-			wantAlert: true,
-		},
-		{
-			name:      "站点静音后不触发",
-			provider:  &repository.Provider{ID: 2, Name: "pet", RechargeRate: 1, IgnoreBalanceAlert: true},
-			balance:   balance(50),
-			wantAlert: false,
-		},
-		{
-			name:      "静音优先于站点自定义阈值",
-			provider:  &repository.Provider{ID: 3, Name: "mi", RechargeRate: 1, LowBalanceThreshold: 999, IgnoreBalanceAlert: true},
-			balance:   balance(50),
-			wantAlert: false,
-		},
-		{
-			name:      "余额充足不触发",
-			provider:  &repository.Provider{ID: 4, Name: "ok", RechargeRate: 1},
-			balance:   balance(200),
-			wantAlert: false,
-		},
+		{"跌破阈值触发告警", &repository.Provider{ID: 1, Name: "walk", RechargeRate: 1}, balance(50), true},
+		{"站点静音后不触发", &repository.Provider{ID: 2, Name: "pet", RechargeRate: 1, IgnoreBalanceAlert: true}, balance(50), false},
+		{"静音优先于站点自定义阈值", &repository.Provider{ID: 3, Name: "mi", RechargeRate: 1, LowBalanceThreshold: 999, IgnoreBalanceAlert: true}, balance(50), false},
+		{"余额充足不触发", &repository.Provider{ID: 4, Name: "ok", RechargeRate: 1}, balance(200), false},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			a := newTestAlertService(strategy)
+			store := newFakeStore()
+			a := newTestAlertService(strategy, store, time.Now())
 			a.HandleSyncOutcome(SyncOutcome{
 				Provider: c.provider,
 				Snapshot: &repository.BalanceSnapshot{ProviderID: c.provider.ID, Balance: c.balance},
 			})
-			a.mu.Lock()
-			_, alerted := a.lastAlert[c.provider.ID]
-			a.mu.Unlock()
+			alerted := store.state[c.provider.ID] != nil
 			if alerted != c.wantAlert {
 				t.Errorf("告警触发 = %v, 期望 %v", alerted, c.wantAlert)
 			}
 		})
+	}
+}
+
+func TestDecideBalanceAction(t *testing.T) {
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	ago := func(d time.Duration) *time.Time { t := now.Add(-d); return &t }
+	day := 24 * time.Hour
+	cases := []struct {
+		name    string
+		alertAt *time.Time
+		below   bool
+		remind  time.Duration
+		want    balanceAction
+	}{
+		{"首次跌破发预警", nil, true, day, balanceAlert},
+		{"未满提醒间隔不发", ago(23 * time.Hour), true, day, balanceNoop},
+		{"满提醒间隔发持续偏低", ago(day), true, day, balanceRemind},
+		{"提醒间隔为 0 只发一次", ago(30 * day), true, 0, balanceNoop},
+		{"回升复位", ago(time.Hour), false, day, balanceReset},
+		{"一直正常无动作", nil, false, day, balanceNoop},
+	}
+	for _, c := range cases {
+		if got := decideBalanceAction(c.alertAt, c.below, c.remind, now); got != c.want {
+			t.Errorf("%s: got %v want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestBalanceAlertLatchAcrossSyncs 模拟多轮同步：跌破只发一次、24h 后提醒、回升复位、再跌破再发。
+// 每轮都像 SyncOne 一样从「库」里重新读出锁存，验证重启（内存清空）也不会重发。
+func TestBalanceAlertLatchAcrossSyncs(t *testing.T) {
+	st := StrategySettings{BalanceAlertEnabled: true, BalanceNotifyChannels: []string{"feishu"},
+		DefaultBalanceThreshold: 10, BalanceRemindHours: 24}
+	store := newFakeStore()
+	start := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+
+	sync := func(at time.Time, bal float64) {
+		a := newTestAlertService(st, store, at) // 每轮新建 = 模拟进程重启
+		p := &repository.Provider{ID: 7, Name: "up", RechargeRate: 1, BalanceAlertAt: store.state[7]}
+		a.HandleSyncOutcome(SyncOutcome{Provider: p, Snapshot: &repository.BalanceSnapshot{Balance: &bal}})
+	}
+	sync(start, 5)                     // 跌破 → 写
+	sync(start.Add(10*time.Minute), 5) // 偏低未满 24h → 不写
+	sync(start.Add(time.Hour), 4)      // 同上
+	if len(store.writes) != 1 {
+		t.Fatalf("24h 内应只告警一次，写入 %d 次", len(store.writes))
+	}
+	sync(start.Add(25*time.Hour), 4) // 满 24h → 提醒
+	if len(store.writes) != 2 {
+		t.Fatalf("满 24h 应提醒一次，写入 %d 次", len(store.writes))
+	}
+	sync(start.Add(26*time.Hour), 50) // 回升 → 复位
+	if store.state[7] != nil {
+		t.Fatal("回升后应复位锁存")
+	}
+	sync(start.Add(27*time.Hour), 3) // 再跌破 → 立即再发
+	if len(store.writes) != 4 || store.state[7] == nil {
+		t.Fatalf("复位后再跌破应立即告警，写入 %d 次", len(store.writes))
+	}
+}
+
+func TestBalanceAlertStoreErrorSkipsSend(t *testing.T) {
+	st := StrategySettings{BalanceAlertEnabled: true, BalanceNotifyChannels: []string{"feishu"}, DefaultBalanceThreshold: 10}
+	store := newFakeStore()
+	store.err = errors.New("db down")
+	a := newTestAlertService(st, store, time.Now())
+	bal := 1.0
+	a.HandleSyncOutcome(SyncOutcome{Provider: &repository.Provider{ID: 1, RechargeRate: 1}, Snapshot: &repository.BalanceSnapshot{Balance: &bal}})
+	if len(store.writes) != 0 {
+		t.Fatal("写库失败不应记录锁存")
+	}
+}
+
+func TestBalanceAlertNoChannelsKeepsLatch(t *testing.T) {
+	st := StrategySettings{BalanceAlertEnabled: true, DefaultBalanceThreshold: 10}
+	store := newFakeStore()
+	a := newTestAlertService(st, store, time.Now())
+	bal := 1.0
+	// 供应商没选渠道、全局也没选：不应写锁存，否则配好渠道后这次跌破永远不会再发
+	a.HandleSyncOutcome(SyncOutcome{Provider: &repository.Provider{ID: 1, RechargeRate: 1}, Snapshot: &repository.BalanceSnapshot{Balance: &bal}})
+	if len(store.writes) != 0 {
+		t.Fatal("无渠道时不应写锁存")
+	}
+	// 供应商自己选了渠道：即便全局为空也要发
+	a.HandleSyncOutcome(SyncOutcome{Provider: &repository.Provider{ID: 2, RechargeRate: 1, NotifyChannels: []string{"email"}}, Snapshot: &repository.BalanceSnapshot{Balance: &bal}})
+	if store.state[2] == nil {
+		t.Fatal("供应商自选渠道应生效")
+	}
+}
+
+func TestResolveChannels(t *testing.T) {
+	if got := resolveChannels([]string{"email"}, []string{"feishu"}); !reflect.DeepEqual(got, []string{"email"}) {
+		t.Fatalf("对象级应优先，得到 %v", got)
+	}
+	if got := resolveChannels(nil, []string{"feishu"}); !reflect.DeepEqual(got, []string{"feishu"}) {
+		t.Fatalf("未选时跟随全局，得到 %v", got)
+	}
+	if got := resolveChannels([]string{}, nil); len(got) != 0 {
+		t.Fatalf("两边都空应为空，得到 %v", got)
+	}
+}
+
+func TestProviderLinks(t *testing.T) {
+	p := &repository.Provider{ID: 9, BaseURL: "https://up.example.com"}
+	links := providerLinks(p, "https://mon.example.com")
+	if len(links) != 2 || links[1].URL != "https://mon.example.com/providers?id=9" {
+		t.Fatalf("链接不对: %+v", links)
+	}
+	if got := providerLinks(&repository.Provider{ID: 1}, ""); len(got) != 0 {
+		t.Fatalf("无站点地址也无后台地址时不应有按钮: %+v", got)
+	}
+}
+
+func TestNormalizeConsoleURL(t *testing.T) {
+	cases := map[string]string{
+		" https://mon.example.com/ ": "https://mon.example.com",
+		"mon.example.com":            "",
+		"javascript:alert(1)":        "",
+		"":                           "",
+	}
+	for in, want := range cases {
+		if got := normalizeConsoleURL(in); got != want {
+			t.Errorf("normalizeConsoleURL(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

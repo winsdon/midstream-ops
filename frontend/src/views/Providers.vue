@@ -273,6 +273,12 @@
           </div>
         </div>
 
+        <div>
+          <label class="input-label">{{ t('provider.notifyChannels') }}</label>
+          <NotifyChannelPicker v-model="form.notify_channels" :options="ALL_NOTIFY_CHANNELS" :enabled="enabledChannels" follow-global />
+          <p class="mt-1 text-xs text-gray-400">{{ t('provider.notifyChannelsHint') }}</p>
+        </div>
+
         <template v-if="form.balance_type === 'sub2api'">
           <div class="grid grid-cols-2 gap-4">
             <div>
@@ -755,6 +761,11 @@
           </div>
           <ToggleSwitch v-model="siteIgnoreBalanceAlert" />
         </div>
+        <div v-if="!siteIgnoreBalanceAlert">
+          <label class="input-label">{{ t('provider.notifyChannels') }}</label>
+          <NotifyChannelPicker v-model="siteNotifyChannels" :options="ALL_NOTIFY_CHANNELS" :enabled="enabledChannels" follow-global />
+          <p class="mt-1 text-xs text-gray-400">{{ t('provider.notifyChannelsHint') }}</p>
+        </div>
         <div class="flex items-center justify-between gap-4 rounded-lg bg-gray-50 p-3 dark:bg-dark-800/50">
           <div>
             <p class="text-sm font-medium text-gray-900 dark:text-white">{{ t('provider.selfOperated') }}</p>
@@ -825,6 +836,10 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
+import NotifyChannelPicker from '@/components/common/NotifyChannelPicker.vue'
+import { useEnabledNotifyChannels } from '@/composables/useEnabledNotifyChannels'
+import { ALL_NOTIFY_CHANNELS } from '@/utils/notifyChannels'
 import { providerApi, settingsApi, type KeyCostsResult, type ProviderPayload, type RefreshAllFailure, type TestConnectionPayload } from '@/api'
 import { errorMessage } from '@/api/client'
 import { fmtDateTime, fmtMoney, fmtNum, moneyClass, todayStr } from '@/utils/format'
@@ -922,14 +937,19 @@ const emptyForm = (): ProviderPayload & {
   login_password?: string
   access_token?: string
   refresh_token?: string
+  notify_channels: string[]
 } => ({
   name: '', note: '', balance_type: 'sub2api', platform: 'sub2api', auth_mode: 'password',
   base_url: '', login_email: '', login_password: '', access_token: '', refresh_token: '',
   upstream_user_id: '', low_balance_threshold: 0, recharge_rate: 1,
   cost_max_concurrency: 0, cost_interval_ms: 0,
-  probe_enabled: false, probe_model: '', ignore_balance_alert: false, self_operated: false
+  probe_enabled: false, probe_model: '', ignore_balance_alert: false, self_operated: false,
+  // 新上游默认飞书（与后端 DefaultProviderNotifyChannels 一致）
+  notify_channels: ['feishu']
 })
 const form = ref(emptyForm())
+const { enabled: enabledChannels } = useEnabledNotifyChannels()
+const route = useRoute()
 
 // 切换平台时纠正不合法的认证模式组合
 function onPlatformChange() {
@@ -1114,7 +1134,8 @@ function openEdit(p: Provider) {
     low_balance_threshold: p.low_balance_threshold, recharge_rate: p.recharge_rate || 1,
     cost_max_concurrency: p.cost_max_concurrency || 0, cost_interval_ms: p.cost_interval_ms || 0,
     probe_enabled: p.probe_enabled, probe_model: p.probe_model || '',
-    ignore_balance_alert: p.ignore_balance_alert, self_operated: p.self_operated
+    ignore_balance_alert: p.ignore_balance_alert, self_operated: p.self_operated,
+    notify_channels: [...(p.notify_channels || [])]
   }
   formError.value = ''
   testResult.value = ''
@@ -1138,7 +1159,8 @@ async function saveForm() {
       probe_enabled: form.value.probe_enabled,
       probe_model: form.value.probe_model || null,
       ignore_balance_alert: form.value.ignore_balance_alert,
-      self_operated: form.value.self_operated
+      self_operated: form.value.self_operated,
+      notify_channels: form.value.notify_channels || []
     }
     // 凭据：有值才提交，编辑时留空表示不修改
     if (form.value.login_password) {
@@ -1409,6 +1431,7 @@ const siteCostIntervalMs = ref(0)
 const siteCostSyncPaused = ref(false)
 const siteIgnoreBalanceAlert = ref(false)
 const siteSelfOperated = ref(false)
+const siteNotifyChannels = ref<string[]>([])
 
 // 运营成本弹窗（仅自营站）：取数与表单状态都在 OperatingCostDialog 内部
 const showOpCosts = ref(false)
@@ -1429,6 +1452,7 @@ function openSiteSettings(p: Provider) {
   siteCostSyncPaused.value = p.cost_sync_paused || false
   siteIgnoreBalanceAlert.value = p.ignore_balance_alert
   siteSelfOperated.value = p.self_operated
+  siteNotifyChannels.value = [...(p.notify_channels || [])]
   showSiteSettings.value = true
 }
 
@@ -1456,7 +1480,8 @@ async function saveSiteSettings() {
       probe_model: p.probe_model || null,
       ignore_balance_alert: siteIgnoreBalanceAlert.value,
       // 必须显式带上：update 是全字段覆盖，省略等同 false 会静默清除自营标记
-      self_operated: siteSelfOperated.value
+      self_operated: siteSelfOperated.value,
+      notify_channels: siteNotifyChannels.value
     })
     showSiteSettings.value = false
     app.showSuccess(t('common.success'))
@@ -1555,6 +1580,13 @@ async function doSync(backfill: boolean) {
 
 onMounted(async () => {
   await load()
+  // 通知卡片「在监控后台查看」带 ?id=：定位到该上游（按名称筛选出这一张卡片）
+  const focusId = Number(route.query.id)
+  if (focusId) {
+    const p = providers.value.find((x) => x.id === focusId)
+    // 写输入框绑定的 search（防抖后同步到 searchQuery），框里能看到筛选条件，清空即恢复全部
+    if (p) search.value = p.name
+  }
   // 策略同时驱动自动刷新提示与全局余额阈值；读取失败不影响主列表。
   try {
     const st = await settingsApi.getStrategy()

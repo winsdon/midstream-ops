@@ -85,31 +85,27 @@
             <p class="mt-1 text-xs text-gray-400">{{ t('settings.triggerAmountHint') }}</p>
           </div>
 
+          <!-- 持续偏低提醒间隔 -->
+          <div>
+            <label class="input-label">{{ t('settings.remindHours') }}</label>
+            <div class="flex items-center gap-2">
+              <input
+                v-model.number="strategy.balance_remind_hours"
+                type="number" min="0" step="1"
+                class="input !w-24 !py-1.5 text-sm"
+              />
+              <span class="text-sm text-gray-500">{{ t('settings.remindHoursUnit') }}</span>
+            </div>
+            <p class="mt-1 text-xs text-gray-400">{{ t('settings.remindHoursHint') }}</p>
+          </div>
+
           <!-- 通知渠道多选 -->
           <div>
             <label class="input-label">
               {{ t('settings.notifyChannels') }}
-              <span class="text-red-500">*</span>
             </label>
-            <p v-if="!availableChannels.length" class="py-1 text-sm italic text-gray-400">
-              {{ t('settings.noChannelsConfigured') }}
-            </p>
-            <div v-else class="flex flex-wrap gap-2">
-              <button
-                v-for="ch in availableChannels" :key="ch"
-                type="button"
-                class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors"
-                :class="strategy.balance_notify_channels.includes(ch)
-                  ? 'border-primary-500 bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-300'
-                  : 'border-gray-200 bg-gray-50 text-gray-500 hover:bg-gray-100 dark:border-dark-700 dark:bg-dark-800 dark:text-dark-400'"
-                @click="toggleChannel('balance', ch)"
-              >
-                <Icon name="chat" size="sm" />
-                {{ channelLabel(ch) }}
-              </button>
-            </div>
-            <p v-if="availableChannels.length && !strategy.balance_notify_channels.length"
-               class="mt-1 text-xs text-red-500">{{ t('settings.mustSelectChannel') }}</p>
+            <!-- 上游可在站点设置里单独选渠道（默认飞书），这里是没选渠道的上游的兜底，故不强制 -->
+            <NotifyChannelPicker v-model="strategy.balance_notify_channels" :options="availableChannels" />
           </div>
 
           <!-- 自定义文案 -->
@@ -157,23 +153,7 @@
               {{ t('settings.notifyChannels') }}
               <span class="text-red-500">*</span>
             </label>
-            <p v-if="!availableChannels.length" class="py-1 text-sm italic text-gray-400">
-              {{ t('settings.noChannelsConfigured') }}
-            </p>
-            <div v-else class="flex flex-wrap gap-2">
-              <button
-                v-for="ch in availableChannels" :key="ch"
-                type="button"
-                class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors"
-                :class="strategy.rate_notify_channels.includes(ch)
-                  ? 'border-primary-500 bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-300'
-                  : 'border-gray-200 bg-gray-50 text-gray-500 hover:bg-gray-100 dark:border-dark-700 dark:bg-dark-800 dark:text-dark-400'"
-                @click="toggleChannel('rate', ch)"
-              >
-                <Icon name="chat" size="sm" />
-                {{ channelLabel(ch) }}
-              </button>
-            </div>
+            <NotifyChannelPicker v-model="strategy.rate_notify_channels" :options="availableChannels" />
           </div>
 
           <div>
@@ -225,25 +205,7 @@
               {{ t('settings.notifyChannels') }}
               <span class="text-red-500">*</span>
             </label>
-            <p v-if="!availableChannels.length" class="py-1 text-sm italic text-gray-400">
-              {{ t('settings.noChannelsConfigured') }}
-            </p>
-            <div v-else class="flex flex-wrap gap-2">
-              <button
-                v-for="ch in availableChannels" :key="ch"
-                type="button"
-                class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors"
-                :class="strategy.credit_notify_channels.includes(ch)
-                  ? 'border-primary-500 bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-300'
-                  : 'border-gray-200 bg-gray-50 text-gray-500 hover:bg-gray-100 dark:border-dark-700 dark:bg-dark-800 dark:text-dark-400'"
-                @click="toggleChannel('credit', ch)"
-              >
-                <Icon name="chat" size="sm" />
-                {{ channelLabel(ch) }}
-              </button>
-            </div>
-            <p v-if="availableChannels.length && !strategy.credit_notify_channels.length"
-               class="mt-1 text-xs text-red-500">{{ t('settings.mustSelectChannel') }}</p>
+            <NotifyChannelPicker v-model="strategy.credit_notify_channels" :options="availableChannels" required />
           </div>
 
           <div>
@@ -307,25 +269,7 @@
               {{ t('settings.notifyChannels') }}
               <span class="text-red-500">*</span>
             </label>
-            <p v-if="!availableChannels.length" class="py-1 text-sm italic text-gray-400">
-              {{ t('settings.noChannelsConfigured') }}
-            </p>
-            <div v-else class="flex flex-wrap gap-2">
-              <button
-                v-for="ch in availableChannels" :key="ch"
-                type="button"
-                class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors"
-                :class="strategy.user_balance_notify_channels.includes(ch)
-                  ? 'border-primary-500 bg-primary-50 text-primary-700 dark:bg-primary-900/30 dark:text-primary-300'
-                  : 'border-gray-200 bg-gray-50 text-gray-500 hover:bg-gray-100 dark:border-dark-700 dark:bg-dark-800 dark:text-dark-400'"
-                @click="toggleChannel('userBalance', ch)"
-              >
-                <Icon name="chat" size="sm" />
-                {{ channelLabel(ch) }}
-              </button>
-            </div>
-            <p v-if="availableChannels.length && !strategy.user_balance_notify_channels.length"
-               class="mt-1 text-xs text-red-500">{{ t('settings.mustSelectChannel') }}</p>
+            <NotifyChannelPicker v-model="strategy.user_balance_notify_channels" :options="availableChannels" required />
           </div>
 
           <div>
@@ -354,6 +298,13 @@
     <!-- ===== 通知与渠道 ===== -->
     <template v-else-if="activeTab === 'notify'">
       <p class="text-sm text-gray-500 dark:text-dark-400">{{ t('settings.notifyDesc') }}</p>
+
+      <!-- 监控后台地址：通知卡片的「在监控后台查看」按钮（随顶部保存一起提交到策略设置） -->
+      <div class="card p-5">
+        <p class="font-medium text-gray-900 dark:text-white">{{ t('settings.consoleUrlTitle') }}</p>
+        <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">{{ t('settings.consoleUrlDesc') }}</p>
+        <input v-model.trim="strategy.console_url" class="input mt-3" :placeholder="t('settings.consoleUrlPlaceholder')" />
+      </div>
 
       <!-- 钉钉 -->
       <div class="card p-5">
@@ -435,6 +386,60 @@
           </div>
         </div>
       </div>
+
+      <!-- 邮件 -->
+      <div class="card p-5">
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="font-medium text-gray-900 dark:text-white">{{ t('settings.email') }}</p>
+            <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">{{ t('settings.emailDesc') }}</p>
+          </div>
+          <div class="flex items-center gap-3">
+            <button class="btn btn-secondary text-xs" :disabled="testing === 'email'" @click="test('email')">
+              {{ testing === 'email' ? t('common.loading') : t('settings.testSend') }}
+            </button>
+            <ToggleSwitch v-model="channels.email.enabled" />
+          </div>
+        </div>
+        <div v-if="channels.email.enabled" class="mt-4 grid gap-3 border-t border-gray-100 pt-4 dark:border-dark-800 sm:grid-cols-2">
+          <div>
+            <label class="input-label">{{ t('settings.emailHost') }}</label>
+            <input v-model.trim="channels.email.host" class="input" placeholder="smtp.example.com" />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="input-label">{{ t('settings.emailPort') }}</label>
+              <input v-model.number="channels.email.port" type="number" min="0" class="input" placeholder="465" />
+            </div>
+            <div>
+              <label class="input-label">{{ t('settings.emailSecurity') }}</label>
+              <select v-model="channels.email.security" class="input">
+                <option value="ssl">{{ t('settings.emailSecuritySSL') }}</option>
+                <option value="starttls">{{ t('settings.emailSecurityStartTLS') }}</option>
+                <option value="none">{{ t('settings.emailSecurityNone') }}</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label class="input-label">{{ t('settings.emailUsername') }}</label>
+            <input v-model.trim="channels.email.username" class="input" autocomplete="off" />
+          </div>
+          <div>
+            <label class="input-label">{{ t('settings.emailPassword') }}</label>
+            <input v-model="emailPassword" type="password" class="input"
+              :placeholder="notify?.email.has_password ? t('settings.secretKeep') : ''" autocomplete="new-password" />
+          </div>
+          <div>
+            <label class="input-label">{{ t('settings.emailFrom') }}</label>
+            <input v-model.trim="channels.email.from" class="input" placeholder="SupeAi 监控 <noreply@example.com>" />
+          </div>
+          <div>
+            <label class="input-label">{{ t('settings.emailTo') }}</label>
+            <textarea v-model="emailToText" rows="3" class="input resize-none font-mono !text-xs" placeholder="ops@example.com"></textarea>
+            <p class="mt-1 text-xs text-gray-400">{{ t('settings.emailToHint') }}</p>
+          </div>
+        </div>
+      </div>
     </template>
 
     <!-- ===== 渠道推送 ===== -->
@@ -449,10 +454,11 @@ import { useI18n } from 'vue-i18n'
 import { settingsApi } from '@/api'
 import { errorMessage } from '@/api/client'
 import { useAppStore } from '@/stores/app'
-import type { NotifyChannels, StrategySettings } from '@/types'
+import type { EmailChannelConfig, NotifyChannels, StrategySettings } from '@/types'
 import Icon from '@/components/icons/Icon.vue'
 import LoadingState from '@/components/common/LoadingState.vue'
 import ToggleSwitch from '@/components/common/ToggleSwitch.vue'
+import NotifyChannelPicker from '@/components/common/NotifyChannelPicker.vue'
 import StatusPushPanel from '@/components/settings/StatusPushPanel.vue'
 import SelfConnectionPanel from '@/components/settings/SelfConnectionPanel.vue'
 
@@ -490,7 +496,9 @@ const strategy = ref<StrategySettings>({
   user_balance_alert_enabled: false,
   default_user_balance_threshold: 10,
   user_balance_notify_channels: [],
-  user_balance_template: ''
+  user_balance_template: '',
+  balance_remind_hours: 24,
+  console_url: ''
 })
 
 // 后端下发的默认模板与可用渠道（默认模板只在后端定义一份，避免前后端漂移）
@@ -531,41 +539,19 @@ const creditTemplateRef = ref<HTMLTextAreaElement | null>(null)
 const userBalanceTemplateRef = ref<HTMLTextAreaElement | null>(null)
 
 /**
- * 三类告警的字段名与 textarea ref 集中在一张表里。
- * 早先是 kind === 'balance' ? ... : ... 的二元三目，加第三种告警要改两处分支；
- * 查表后再加第四种只需在这里补一行。
+ * 各类告警的模板字段与 textarea ref 集中在一张表里，加一种告警只需补一行。
+ * 渠道多选已收敛到 NotifyChannelPicker，这里不再关心渠道字段。
  */
 type AlertKind = 'balance' | 'rate' | 'credit' | 'userBalance'
 const ALERT_FIELDS: Record<
   AlertKind,
-  { channels: 'balance_notify_channels' | 'rate_notify_channels' | 'credit_notify_channels' | 'user_balance_notify_channels'
-    template: 'balance_template' | 'rate_template' | 'credit_template' | 'user_balance_template'
+  { template: 'balance_template' | 'rate_template' | 'credit_template' | 'user_balance_template'
     ref: typeof balanceTemplateRef }
 > = {
-  balance: { channels: 'balance_notify_channels', template: 'balance_template', ref: balanceTemplateRef },
-  rate: { channels: 'rate_notify_channels', template: 'rate_template', ref: rateTemplateRef },
-  credit: { channels: 'credit_notify_channels', template: 'credit_template', ref: creditTemplateRef },
-  userBalance: { channels: 'user_balance_notify_channels', template: 'user_balance_template', ref: userBalanceTemplateRef }
-}
-
-const CHANNEL_LABELS: Record<string, string> = {
-  dingtalk: '钉钉',
-  feishu: '飞书',
-  telegram: 'Telegram'
-}
-function channelLabel(ch: string): string {
-  return CHANNEL_LABELS[ch] || ch
-}
-
-function toggleChannel(kind: AlertKind, ch: string): void {
-  const key = ALERT_FIELDS[kind].channels
-  const list = strategy.value[key]
-  const idx = list.indexOf(ch)
-  // 不可变更新：直接 splice 会绕过部分响应式追踪场景
-  strategy.value = {
-    ...strategy.value,
-    [key]: idx >= 0 ? list.filter((c) => c !== ch) : [...list, ch]
-  }
+  balance: { template: 'balance_template', ref: balanceTemplateRef },
+  rate: { template: 'rate_template', ref: rateTemplateRef },
+  credit: { template: 'credit_template', ref: creditTemplateRef },
+  userBalance: { template: 'user_balance_template', ref: userBalanceTemplateRef }
 }
 
 // 在光标位置插入变量；无 ref 时退化为追加
@@ -596,14 +582,24 @@ const refreshIntervalMinutes = computed({
 
 // 通知渠道（表单态；secret 单独存，空串 = 未改动不回传）
 const notify = ref<NotifyChannels | null>(null)
+const emptyEmail = (): EmailChannelConfig => ({
+  enabled: false, host: '', port: 465, security: 'ssl', username: '', from: '', to: []
+})
 const channels = ref({
   dingtalk: { enabled: false, webhook: '' },
   feishu: { enabled: false, webhook: '' },
-  telegram: { enabled: false, chat_id: '' }
+  telegram: { enabled: false, chat_id: '' },
+  email: emptyEmail()
 })
 const dingtalkSecret = ref('')
 const feishuSecret = ref('')
 const telegramToken = ref('')
+const emailPassword = ref('')
+// 收件人用多行文本编辑，保存时才拆成数组：边输入边拆会把刚敲的换行吞掉
+const emailToText = ref('')
+function parseEmailTo(text: string): string[] {
+  return text.split(/[\n,;]/).map((x) => x.trim()).filter(Boolean)
+}
 
 async function load(): Promise<void> {
   loading.value = true
@@ -615,7 +611,9 @@ async function load(): Promise<void> {
       rate_notify_channels: st.strategy.rate_notify_channels || [],
       credit_notify_channels: st.strategy.credit_notify_channels || [],
       user_balance_notify_channels: st.strategy.user_balance_notify_channels || [],
-      default_user_balance_threshold: st.strategy.default_user_balance_threshold || 10
+      default_user_balance_threshold: st.strategy.default_user_balance_threshold || 10,
+      balance_remind_hours: st.strategy.balance_remind_hours ?? 24,
+      console_url: st.strategy.console_url || ''
     }
     defaultBalanceTemplate.value = st.default_balance_template
     defaultRateTemplate.value = st.default_rate_template
@@ -626,8 +624,20 @@ async function load(): Promise<void> {
     channels.value = {
       dingtalk: { enabled: nf.dingtalk.enabled, webhook: nf.dingtalk.webhook },
       feishu: { enabled: nf.feishu.enabled, webhook: nf.feishu.webhook },
-      telegram: { enabled: nf.telegram.enabled, chat_id: nf.telegram.chat_id }
+      telegram: { enabled: nf.telegram.enabled, chat_id: nf.telegram.chat_id },
+      email: nf.email
+        ? {
+            enabled: nf.email.enabled,
+            host: nf.email.host,
+            port: nf.email.port || 465,
+            security: nf.email.security || 'ssl',
+            username: nf.email.username,
+            from: nf.email.from,
+            to: nf.email.to || []
+          }
+        : emptyEmail()
     }
+    emailToText.value = channels.value.email.to.join('\n')
   } catch (e) {
     app.showError(errorMessage(e))
   } finally {
@@ -661,12 +671,18 @@ async function save(): Promise<void> {
         enabled: channels.value.telegram.enabled,
         chat_id: channels.value.telegram.chat_id,
         bot_token: telegramToken.value ? telegramToken.value : null
+      },
+      email: {
+        ...channels.value.email,
+        to: parseEmailTo(emailToText.value),
+        password: emailPassword.value ? emailPassword.value : null
       }
     })
     app.showSuccess(t('settings.saved'))
     dingtalkSecret.value = ''
     feishuSecret.value = ''
     telegramToken.value = ''
+    emailPassword.value = ''
     await load()
   } catch (e) {
     app.showError(errorMessage(e))

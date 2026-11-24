@@ -64,16 +64,16 @@
         </p>
       </div>
 
-      <!-- 分组排除 -->
+      <!-- 推送分组（白名单：勾选了才推） -->
       <div v-if="settings.enabled" class="card p-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <p class="font-medium text-gray-900 dark:text-white">{{ t('settings.statusPush.excludeTitle') }}</p>
-            <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">{{ t('settings.statusPush.excludeDesc') }}</p>
+            <p class="font-medium text-gray-900 dark:text-white">{{ t('settings.statusPush.includeTitle') }}</p>
+            <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">{{ t('settings.statusPush.includeDesc') }}</p>
           </div>
           <div class="flex items-center gap-2">
             <span class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
-              {{ t('settings.statusPush.excludedCount', { n: settings.excluded_group_ids.length, total: groups.length }) }}
+              {{ t('settings.statusPush.includedCount', { n: selectedCount, total: groups.length }) }}
             </span>
             <button type="button" class="btn btn-secondary text-xs" :disabled="!groups.length" @click="selectAllGroups">
               {{ t('settings.statusPush.selectAll') }}
@@ -87,16 +87,35 @@
         <p v-if="!groups.length" class="mt-3 border-t border-gray-100 pt-3 text-sm italic text-gray-400 dark:border-dark-800">
           {{ t('settings.statusPush.noGroups') }}
         </p>
-        <div v-else class="mt-3 max-h-72 space-y-0.5 overflow-y-auto border-t border-gray-100 pt-3 dark:border-dark-800">
-          <!-- 顺序沿用后端下发的 sort_order，勾选只改 excluded_group_ids -->
+        <p v-else-if="!selectedCount" class="mt-3 text-xs text-amber-600 dark:text-amber-400">
+          {{ t('settings.statusPush.includeEmpty') }}
+        </p>
+        <div v-if="groups.length" class="mt-3 max-h-72 space-y-0.5 overflow-y-auto border-t border-gray-100 pt-3 dark:border-dark-800">
+          <!-- 列表顺序沿用后端下发的 sort_order；图上按请求量排序，由后端决定 -->
           <label
             v-for="g in groups" :key="g.id"
             class="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-sm hover:bg-gray-50 dark:hover:bg-dark-800"
           >
-            <input type="checkbox" class="checkbox" :checked="isExcluded(g.id)" @change="toggleGroup(g.id)" />
+            <input type="checkbox" class="checkbox" :checked="isIncluded(g.id)" @change="toggleGroup(g.id)" />
             <span class="min-w-0 flex-1 truncate text-gray-700 dark:text-gray-300">{{ g.name }}</span>
             <span class="flex-shrink-0 text-xs tabular-nums text-gray-400 dark:text-dark-500">×{{ g.rate_multiplier }}</span>
           </label>
+        </div>
+      </div>
+
+      <!-- 底部文案 -->
+      <div v-if="settings.enabled" class="card p-5">
+        <p class="font-medium text-gray-900 dark:text-white">{{ t('settings.statusPush.footerTitle') }}</p>
+        <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">{{ t('settings.statusPush.footerDesc') }}</p>
+        <div class="mt-3 space-y-3 border-t border-gray-100 pt-3 dark:border-dark-800">
+          <div>
+            <label class="input-label">{{ t('settings.statusPush.footerOk') }}</label>
+            <textarea v-model="settings.footer_ok" rows="2" maxlength="120" class="input resize-none !text-xs"></textarea>
+          </div>
+          <div>
+            <label class="input-label">{{ t('settings.statusPush.footerDegraded') }}</label>
+            <textarea v-model="settings.footer_degraded" rows="2" maxlength="120" class="input resize-none !text-xs"></textarea>
+          </div>
         </div>
       </div>
 
@@ -238,8 +257,10 @@ function defaultSettings(): StatusPushSettings {
     interval_minutes: 60,
     window_minutes: 90,
     chat_ids: [],
-    excluded_group_ids: [],
-    title: t('settings.statusPush.defaultTitle')
+    included_group_ids: [],
+    title: t('settings.statusPush.defaultTitle'),
+    footer_ok: '',
+    footer_degraded: ''
   }
 }
 
@@ -248,6 +269,11 @@ const info = ref<StatusPushInfo | null>(null)
 const settings = ref<StatusPushSettings>(defaultSettings())
 /** textarea 的原始文本；提交时才解析，避免用户敲一半就被 trim 掉 */
 const chatIdsText = ref('')
+/**
+ * 勾选的分组（白名单）。单独成一个状态而不是直接用 settings.included_group_ids：
+ * 老配置下后者是 null，真实勾选集由后端按排除集换算后放在 info.included_group_ids。
+ */
+const includedIds = ref<number[]>([])
 
 const groups = computed(() => info.value?.available_groups ?? [])
 const lastPush = computed(() => info.value?.last_push ?? null)
@@ -293,9 +319,12 @@ function onWindowChange(v: string | number | boolean | null): void {
   settings.value = { ...settings.value, window_minutes: Math.round(n) }
 }
 
-function isExcluded(id: number): boolean {
-  return settings.value.excluded_group_ids.includes(id)
+function isIncluded(id: number): boolean {
+  return includedIds.value.includes(id)
 }
+
+/** 只数当前可选列表里的：被删除/隐藏的分组即便还在勾选集里，也不会出现在图上 */
+const selectedCount = computed(() => groups.value.filter((g) => includedIds.value.includes(g.id)).length)
 
 /** 勾选结果按 available_groups 顺序重排，落库的数组顺序与页面展示一致，便于比对 */
 function sortByGroupOrder(ids: number[]): number[] {
@@ -307,23 +336,24 @@ function sortByGroupOrder(ids: number[]): number[] {
 }
 
 function toggleGroup(id: number): void {
-  const cur = settings.value.excluded_group_ids
+  const cur = includedIds.value
   const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]
-  settings.value = { ...settings.value, excluded_group_ids: sortByGroupOrder(next) }
+  includedIds.value = sortByGroupOrder(next)
 }
 
 function selectAllGroups(): void {
-  settings.value = { ...settings.value, excluded_group_ids: groups.value.map((g) => g.id) }
+  includedIds.value = groups.value.map((g) => g.id)
 }
 
 function clearGroupSelection(): void {
-  settings.value = { ...settings.value, excluded_group_ids: [] }
+  includedIds.value = []
 }
 
 /** 后端 normalize 后的值一律覆盖本地（含 chat_ids 的排序/去重） */
 function applySettings(s: StatusPushSettings): void {
-  settings.value = { ...s, chat_ids: s.chat_ids || [], excluded_group_ids: s.excluded_group_ids || [] }
+  settings.value = { ...s, chat_ids: s.chat_ids || [] }
   chatIdsText.value = (s.chat_ids || []).join('\n')
+  if (s.included_group_ids) includedIds.value = [...s.included_group_ids]
 }
 
 async function load(silent = false): Promise<void> {
@@ -333,6 +363,8 @@ async function load(silent = false): Promise<void> {
     const data = await settingsApi.getStatusPush()
     info.value = data
     applySettings(data.settings)
+    // 勾选集以 GET 顶层字段为准：老配置（只有排除集）由后端换算好
+    includedIds.value = [...(data.included_group_ids || [])]
   } catch (e) {
     app.showError(errorMessage(e))
   } finally {
@@ -346,8 +378,11 @@ function buildPayload(): StatusPushSettings {
     interval_minutes: settings.value.interval_minutes,
     window_minutes: settings.value.window_minutes,
     chat_ids: parseChatIds(chatIdsText.value),
-    excluded_group_ids: sortByGroupOrder(settings.value.excluded_group_ids),
-    title: settings.value.title.trim()
+    // 一律提交数组（哪怕为空）：提交后老配置即转为白名单
+    included_group_ids: sortByGroupOrder(includedIds.value),
+    title: settings.value.title.trim(),
+    footer_ok: settings.value.footer_ok.trim(),
+    footer_degraded: settings.value.footer_degraded.trim()
   }
 }
 
@@ -398,7 +433,7 @@ async function loadPreview(): Promise<void> {
     // 传表单当前值（可能还没保存）：预览必须与眼前的下拉/勾选一致
     const blob = await settingsApi.statusPushPreview({
       windowMinutes: settings.value.window_minutes,
-      excludedGroupIds: settings.value.excluded_group_ids
+      includedGroupIds: includedIds.value
     })
     // 先释放上一张：反复点预览会不断产生 blob URL，不撤销就泄漏到页面关闭
     revokePreview()

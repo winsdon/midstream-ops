@@ -5,39 +5,78 @@ import (
 	"fmt"
 	"log"
 	"strings"
-	"sync"
 	"time"
 
 	"sub2api-account-monitor/internal/notify"
+	"sub2api-account-monitor/internal/repository"
 )
 
-// balanceAlertCooldown 余额预警冷却：同一供应商 1 小时内只发一次。
-const balanceAlertCooldown = time.Hour
+// balanceAlertStore 余额告警锁存的持久化（由 repository.ProviderRepo 实现）。
+// 在使用处定义小接口：AlertService 只需要这一个方法，测试可以直接替换。
+type balanceAlertStore interface {
+	SwapBalanceAlertAt(ctx context.Context, id int64, prev, next *time.Time) (bool, error)
+}
 
-// AlertService 预警编排：余额预警（带冷却与恢复清零）+ 倍率变更预警。
-// 只依赖 SettingsService（开关/阈值/模板/渠道）与 notify.Manager（发送），
+// balanceAlertStoreTimeout 写锁存的超时。AfterSync 在采集链路上同步调用，不能被库卡住。
+const balanceAlertStoreTimeout = 5 * time.Second
+
+// AlertService 预警编排：余额预警（锁存 + 定期提醒）、倍率变更、授信与客户余额预警。
+// 依赖 SettingsService（开关/阈值/模板/渠道）、notify.Manager（发送）与锁存存储，
 // 由装配层挂到 ProviderSyncService.AfterSync 与 RateService.OnRateChanged。
 type AlertService struct {
 	settings *SettingsService
 	notifier *notify.Manager
-
-	mu        sync.Mutex
-	lastAlert map[int64]time.Time // provider_id → 上次余额预警时刻
+	store    balanceAlertStore
+	now      func() time.Time
 }
 
 // NewAlertService 创建 AlertService。
-func NewAlertService(settings *SettingsService, notifier *notify.Manager) *AlertService {
-	return &AlertService{
-		settings:  settings,
-		notifier:  notifier,
-		lastAlert: make(map[int64]time.Time),
+func NewAlertService(settings *SettingsService, notifier *notify.Manager, store balanceAlertStore) *AlertService {
+	return &AlertService{settings: settings, notifier: notifier, store: store, now: time.Now}
+}
+
+// resolveChannels 对象级渠道优先，未选时跟随全局。返回值可能为空（= 不发）。
+func resolveChannels(override, global []string) []string {
+	if len(override) > 0 {
+		return override
+	}
+	return global
+}
+
+// balanceAction 一次同步后余额告警该做的事。
+type balanceAction int
+
+const (
+	balanceNoop   balanceAction = iota
+	balanceReset                // 回到阈值以上：清锁存，不发
+	balanceAlert                // 首次跌破：发「余额预警」
+	balanceRemind               // 仍偏低且距上次已满提醒间隔：发「余额持续偏低」
+)
+
+// decideBalanceAction 余额告警状态机（纯函数）。
+//
+// 【为什么是锁存而不是冷却】旧实现是内存里的 1 小时冷却：余额一直偏低就每小时发一次，
+// 重启后冷却清空立刻再发，阈值附近抖一下又清一次冷却。锁存把「跌破」当成一个事件：
+// 跌破发一次，之后只按提醒间隔（默认 24 小时，0 = 不提醒）催；回升才复位。
+func decideBalanceAction(alertAt *time.Time, below bool, remind time.Duration, now time.Time) balanceAction {
+	switch {
+	case !below && alertAt != nil:
+		return balanceReset
+	case !below:
+		return balanceNoop
+	case alertAt == nil:
+		return balanceAlert
+	case remind > 0 && now.Sub(*alertAt) >= remind:
+		return balanceRemind
+	default:
+		return balanceNoop
 	}
 }
 
 // HandleSyncOutcome AfterSync 钩子：检查余额预警。
 func (a *AlertService) HandleSyncOutcome(o SyncOutcome) {
 	st := a.settings.Strategy()
-	if !st.BalanceAlertEnabled || len(st.BalanceNotifyChannels) == 0 {
+	if !st.BalanceAlertEnabled {
 		return
 	}
 	p := o.Provider
@@ -61,27 +100,66 @@ func (a *AlertService) HandleSyncOutcome(o SyncOutcome) {
 		rate = 1
 	}
 	cny := *o.Snapshot.Balance * rate
-
-	if cny >= threshold {
-		// 恢复到阈值上方：清冷却，下次跌破立即告警
-		a.mu.Lock()
-		delete(a.lastAlert, p.ID)
-		a.mu.Unlock()
+	now := a.now()
+	action := decideBalanceAction(p.BalanceAlertAt, cny < threshold,
+		time.Duration(st.BalanceRemindHours)*time.Hour, now)
+	if action == balanceNoop {
 		return
 	}
+	channels := resolveChannels(p.NotifyChannels, st.BalanceNotifyChannels)
+	if action != balanceReset && len(channels) == 0 {
+		return // 没有可发的渠道：不动锁存，配好渠道后下一轮就能正常告警
+	}
 
-	a.mu.Lock()
-	last, ok := a.lastAlert[p.ID]
-	if ok && time.Since(last) < balanceAlertCooldown {
-		a.mu.Unlock()
+	var next *time.Time
+	if action != balanceReset {
+		next = &now
+	}
+	// 先写锁存再发：写失败就不发，宁可这一轮漏发（下一轮会重试），也不要
+	// 「发了但没记住」导致每轮重复发。
+	ctx, cancel := context.WithTimeout(context.Background(), balanceAlertStoreTimeout)
+	defer cancel()
+	swapped, err := a.store.SwapBalanceAlertAt(ctx, p.ID, p.BalanceAlertAt, next)
+	if err != nil {
+		log.Printf("[alert] 写余额告警状态失败（本轮不发）%s: %v", p.Name, err)
 		return
 	}
-	a.lastAlert[p.ID] = time.Now()
-	a.mu.Unlock()
+	if !swapped || action == balanceReset {
+		return // 被并发的另一轮同步抢先处理了，或只是复位
+	}
 
-	text := renderBalanceTemplate(st.BalanceTemplate, p.Name, cny, threshold)
-	go a.send(st.BalanceNotifyChannels, notify.Message{Title: "余额预警", Text: text})
-	log.Printf("[alert] 余额预警: %s ¥%.2f < ¥%.2f", p.Name, cny, threshold)
+	title := "余额预警"
+	if action == balanceRemind {
+		title = "余额持续偏低"
+	}
+	msg := notify.Message{
+		Title: title,
+		Text:  renderBalanceTemplate(st.BalanceTemplate, p.Name, cny, threshold),
+		Level: notify.LevelWarning,
+		Links: providerLinks(p, st.ConsoleURL),
+	}
+	go a.send(channels, msg)
+	log.Printf("[alert] %s: %s ¥%.2f < ¥%.2f → %v", title, p.Name, cny, threshold, channels)
+}
+
+// providerLinks 上游告警卡片按钮：上游站点 + 监控后台（配置了地址时）。
+func providerLinks(p *repository.Provider, consoleURL string) []notify.Link {
+	var links []notify.Link
+	if p.BaseURL != "" {
+		links = append(links, notify.Link{Text: "打开上游站点", URL: p.BaseURL})
+	}
+	if consoleURL != "" {
+		links = append(links, notify.Link{Text: "在监控后台查看", URL: fmt.Sprintf("%s/providers?id=%d", consoleURL, p.ID)})
+	}
+	return links
+}
+
+// customerLinks 授信 / 客户余额告警卡片按钮。
+func customerLinks(customerID int64, consoleURL string) []notify.Link {
+	if consoleURL == "" || customerID <= 0 {
+		return nil
+	}
+	return []notify.Link{{Text: "在监控后台查看", URL: fmt.Sprintf("%s/credit?id=%d", consoleURL, customerID)}}
 }
 
 // renderBalanceTemplate 渲染余额预警文案（空模板用默认）。
@@ -165,16 +243,20 @@ func renderCreditTemplate(tpl, customerName string, band int, outstanding, limit
 // 这里只负责渲染与投递——不要在此加内存 map，那会与库里的闩锁形成两个真相源。
 func (a *AlertService) HandleCreditAlert(ev CreditAlertEvent) {
 	st := a.settings.Strategy()
-	if !st.CreditAlertEnabled || len(st.CreditNotifyChannels) == 0 {
+	channels := resolveChannels(ev.NotifyChannels, st.CreditNotifyChannels)
+	if !st.CreditAlertEnabled || len(channels) == 0 {
 		return
 	}
 	text := renderCreditTemplate(st.CreditTemplate, ev.CustomerName, ev.Band,
 		ev.Outstanding, ev.CreditLimit, ev.Available)
-	title := "授信额度预警"
+	title, level := "授信额度预警", notify.LevelWarning
 	if ev.Band >= creditBandOverflow {
-		title = "授信额度超限"
+		title, level = "授信额度超限", notify.LevelDanger
 	}
-	go a.send(st.CreditNotifyChannels, notify.Message{Title: title, Text: text})
+	go a.send(channels, notify.Message{
+		Title: title, Text: text, Level: level,
+		Links: customerLinks(ev.CustomerID, st.ConsoleURL),
+	})
 	// 日志只打客户名与金额，不打 KYC 身份信息
 	log.Printf("[alert] 授信预警: %s 达 %d%% (敞口 %.2f / 额度 %.2f)",
 		ev.CustomerName, ev.Band, ev.Outstanding, ev.CreditLimit)
@@ -196,7 +278,8 @@ func renderUserBalanceTemplate(tpl, customerName, userID string, balance, thresh
 // HandleUserBalanceAlert 客户线上余额跌破 / 补催钩子。边沿与冷却在 CreditService。
 func (a *AlertService) HandleUserBalanceAlert(ev UserBalanceAlertEvent) {
 	st := a.settings.Strategy()
-	if !st.UserBalanceAlertEnabled || len(st.UserBalanceNotifyChannels) == 0 {
+	channels := resolveChannels(ev.NotifyChannels, st.UserBalanceNotifyChannels)
+	if !st.UserBalanceAlertEnabled || len(channels) == 0 {
 		return
 	}
 	text := renderUserBalanceTemplate(st.UserBalanceTemplate, ev.CustomerName, ev.UserID, ev.Balance, ev.Threshold)
@@ -204,7 +287,10 @@ func (a *AlertService) HandleUserBalanceAlert(ev UserBalanceAlertEvent) {
 	if ev.Reminder {
 		title = "客户余额持续偏低"
 	}
-	go a.send(st.UserBalanceNotifyChannels, notify.Message{Title: title, Text: text})
+	go a.send(channels, notify.Message{
+		Title: title, Text: text, Level: notify.LevelWarning,
+		Links: customerLinks(ev.CustomerID, st.ConsoleURL),
+	})
 	log.Printf("[alert] 客户余额预警: %s (#%s) $%.2f < $%.2f reminder=%v",
 		ev.CustomerName, ev.UserID, ev.Balance, ev.Threshold, ev.Reminder)
 }

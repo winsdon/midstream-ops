@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strings"
 	"sync"
 
 	"sub2api-account-monitor/internal/notify"
@@ -43,8 +45,11 @@ type StrategySettings struct {
 	BalanceAlertEnabled bool `json:"balance_alert_enabled"`
 	// DefaultBalanceThreshold 全局触发金额（CNY）；供应商自身阈值 > 0 时优先用供应商的
 	DefaultBalanceThreshold float64 `json:"default_balance_threshold"`
-	// BalanceNotifyChannels 接收余额预警的渠道名（dingtalk|feishu|telegram）；空 = 不发送
+	// BalanceNotifyChannels 接收余额预警的默认渠道（dingtalk|feishu|telegram|email）；
+	// 供应商自己选了渠道时以供应商的为准，见 resolveChannels。
 	BalanceNotifyChannels []string `json:"balance_notify_channels"`
+	// BalanceRemindHours 跌破阈值后仍偏低时的提醒间隔（小时）；0 = 只在跌破时发一次。
+	BalanceRemindHours int `json:"balance_remind_hours"`
 	// BalanceTemplate 自定义文案，支持 {siteName} {balance} {threshold}；空则用默认模板
 	BalanceTemplate string `json:"balance_template"`
 
@@ -65,6 +70,10 @@ type StrategySettings struct {
 	UserBalanceNotifyChannels   []string `json:"user_balance_notify_channels"`
 	// UserBalanceTemplate 支持 {customerName} {userId} {balance} {threshold}；空则用默认模板
 	UserBalanceTemplate string `json:"user_balance_template"`
+
+	// ConsoleURL 监控后台的访问地址（如 https://monitor.example.com），用于通知卡片里
+	// 「在监控后台查看」按钮；空 = 不出该按钮。
+	ConsoleURL string `json:"console_url"`
 }
 
 // normalize 填充默认值并夹紧下限。
@@ -90,7 +99,24 @@ func (s *StrategySettings) normalize() {
 	if s.UserBalanceNotifyChannels == nil {
 		s.UserBalanceNotifyChannels = []string{}
 	}
+	if s.BalanceRemindHours < 0 {
+		s.BalanceRemindHours = 0
+	}
+	s.ConsoleURL = normalizeConsoleURL(s.ConsoleURL)
 }
+
+// normalizeConsoleURL 去空白与末尾斜杠；不是 http(s) 绝对地址时置空（按钮不出现，
+// 好过发出一个点不开的链接）。
+func normalizeConsoleURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return strings.TrimRight(u.String(), "/")
+}
+
+// defaultBalanceRemindHours 余额持续偏低的默认提醒间隔：一天一次。
+const defaultBalanceRemindHours = 24
 
 // defaultStrategy 缺省策略。
 // 刷新默认开启（间隔 10 分钟）：与旧版 cron 自动采集行为保持连续，升级不静默停采；
@@ -101,6 +127,7 @@ func defaultStrategy() StrategySettings {
 		RefreshIntervalSeconds:      600,
 		DefaultBalanceThreshold:     10,
 		BalanceNotifyChannels:       []string{},
+		BalanceRemindHours:          defaultBalanceRemindHours,
 		RateNotifyChannels:          []string{},
 		CreditNotifyChannels:        []string{},
 		DefaultUserBalanceThreshold: 10,
@@ -142,7 +169,9 @@ func (s *SettingsService) load(ctx context.Context) error {
 		return fmt.Errorf("读取策略设置失败: %w", err)
 	}
 	if raw != "" {
-		var st StrategySettings
+		// 以默认值为底再反序列化：老版本存的 JSON 没有新字段（如 balance_remind_hours），
+		// 直接解到零值会把「默认 24 小时」变成「0 = 不提醒」。
+		st := defaultStrategy()
 		if err := json.Unmarshal([]byte(raw), &st); err != nil {
 			return fmt.Errorf("解析策略设置失败: %w", err)
 		}

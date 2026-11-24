@@ -49,8 +49,13 @@ type Provider struct {
 	// SelfOperated 自营站：本站自己经营的上游，其上游实扣是左手倒右手，
 	// 不计入成本；真实支出改由 provider_operating_costs 手工记账。
 	SelfOperated bool
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	// NotifyChannels 本站点告警走哪些渠道（dingtalk|feishu|telegram|email）；空 = 跟随全局。
+	NotifyChannels []string
+	// BalanceAlertAt 上次余额告警时刻；nil = 不在告警态。只由 SetBalanceAlertAt 写，
+	// 不进 UpdateParams（编辑站点不能把告警锁存冲掉）。
+	BalanceAlertAt *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 // ProviderRepo 供应商存储。
@@ -83,7 +88,8 @@ const providerCols = `id, name, note, balance_type, platform, auth_mode, role, b
 	access_token, refresh_token, session_cookie, upstream_user_id, quota_per_unit,
 	token_expires_at, low_balance_threshold, probe_enabled, probe_model,
 	last_balance, last_balance_at, last_balance_error, recharge_rate, login_failures, login_cooldown_until,
-	ignore_balance_alert, self_operated, cost_max_concurrency, cost_interval_ms, cost_sync_paused, created_at, updated_at`
+	ignore_balance_alert, self_operated, cost_max_concurrency, cost_interval_ms, cost_sync_paused,
+	notify_channels, balance_alert_at, created_at, updated_at`
 
 // scanProvider 扫描一行并透明解密凭据字段。
 // 注意：Scan 参数顺序与 providerCols 是手工维持的隐式契约，无编译期保护，
@@ -93,12 +99,14 @@ func (r *ProviderRepo) scanProvider(row interface{ Scan(...any) error }) (*Provi
 	var p Provider
 	var probeModel, lastBalErr sql.NullString
 	var lastBal sql.NullFloat64
-	var loginCooldown, tokenExp sql.NullTime
+	var loginCooldown, tokenExp, balanceAlertAt sql.NullTime
+	var notifyChannels string
 	err := row.Scan(&p.ID, &p.Name, &p.Note, &p.BalanceType, &p.Platform, &p.AuthMode, &p.Role, &p.BaseURL, &p.LoginEmail, &p.LoginPassword,
 		&p.AccessToken, &p.RefreshToken, &p.SessionCookie, &p.UpstreamUserID, &p.QuotaPerUnit,
 		&tokenExp, &p.LowBalanceThreshold, &p.ProbeEnabled, &probeModel,
 		&lastBal, &lastBalAt, &lastBalErr, &p.RechargeRate, &p.LoginFailures, &loginCooldown,
-		&p.IgnoreBalanceAlert, &p.SelfOperated, &p.CostMaxConcurrency, &p.CostIntervalMS, &p.CostSyncPaused, &p.CreatedAt, &p.UpdatedAt)
+		&p.IgnoreBalanceAlert, &p.SelfOperated, &p.CostMaxConcurrency, &p.CostIntervalMS, &p.CostSyncPaused,
+		&notifyChannels, &balanceAlertAt, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -123,6 +131,8 @@ func (r *ProviderRepo) scanProvider(row interface{ Scan(...any) error }) (*Provi
 		p.LastBalanceError = &e
 	}
 	p.LoginCooldownUntil = timePtr(loginCooldown)
+	p.NotifyChannels = DecodeChannels(notifyChannels)
+	p.BalanceAlertAt = timePtr(balanceAlertAt)
 	return &p, nil
 }
 
@@ -248,7 +258,12 @@ type CreateParams struct {
 	CostMaxConcurrency  int
 	CostIntervalMS      int
 	CostSyncPaused      bool
+	// NotifyChannels nil = 用默认（飞书）。
+	NotifyChannels []string
 }
+
+// DefaultProviderNotifyChannels 新上游的默认告警渠道。与迁移 015 的列默认值保持一致。
+var DefaultProviderNotifyChannels = []string{"feishu"}
 
 // normalizePlatformAuth 填充平台/认证模式默认值。
 func normalizePlatformAuth(platform, authMode string) (string, string) {
@@ -267,17 +282,21 @@ func (r *ProviderRepo) Create(ctx context.Context, cp CreateParams) (*Provider, 
 		cp.RechargeRate = 1
 	}
 	platform, authMode := normalizePlatformAuth(cp.Platform, cp.AuthMode)
+	channels := cp.NotifyChannels
+	if channels == nil {
+		channels = DefaultProviderNotifyChannels
+	}
 	var id int64
 	err := r.db.QueryRowContext(ctx, `
 		INSERT INTO providers (name, note, balance_type, platform, auth_mode, base_url, login_email, login_password,
 			access_token, refresh_token, upstream_user_id,
 			low_balance_threshold, recharge_rate, probe_enabled, probe_model, ignore_balance_alert,
-			self_operated, cost_max_concurrency, cost_interval_ms, cost_sync_paused, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			self_operated, cost_max_concurrency, cost_interval_ms, cost_sync_paused, notify_channels, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
 		cp.Name, cp.Note, cp.BalanceType, platform, authMode, cp.BaseURL, cp.LoginEmail, r.box.Seal(cp.LoginPassword),
 		r.box.Seal(cp.AccessToken), r.box.Seal(cp.RefreshToken), cp.UpstreamUserID,
 		cp.LowBalanceThreshold, cp.RechargeRate, cp.ProbeEnabled, cp.ProbeModel, cp.IgnoreBalanceAlert,
-		cp.SelfOperated, cp.CostMaxConcurrency, cp.CostIntervalMS, cp.CostSyncPaused, nowUTC(), nowUTC()).Scan(&id)
+		cp.SelfOperated, cp.CostMaxConcurrency, cp.CostIntervalMS, cp.CostSyncPaused, EncodeChannels(channels), nowUTC(), nowUTC()).Scan(&id)
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +325,9 @@ type UpdateParams struct {
 	CostMaxConcurrency  int
 	CostIntervalMS      int
 	CostSyncPaused      bool
+	// NotifyChannels nil = 不修改。用指针而不是切片：站点有两个编辑入口
+	// （基本信息表单 / 站点设置弹窗），任何一处漏传都不该把渠道清空。
+	NotifyChannels *[]string
 }
 
 // Update 编辑供应商。任一凭据变化时清 token 缓存与登录冷却（须重新建立会话）。
@@ -326,6 +348,12 @@ func (r *ProviderRepo) Update(ctx context.Context, id int64, up UpdateParams) (*
 		up.IgnoreBalanceAlert, up.SelfOperated, up.CostMaxConcurrency, up.CostIntervalMS, up.CostSyncPaused, nowUTC(), id)
 	if err != nil {
 		return nil, err
+	}
+	if up.NotifyChannels != nil {
+		if _, err := r.db.ExecContext(ctx, `UPDATE providers SET notify_channels=? WHERE id=?`,
+			EncodeChannels(*up.NotifyChannels), id); err != nil {
+			return nil, err
+		}
 	}
 
 	// 凭据字段：任一提供即更新并重置会话状态
@@ -465,6 +493,31 @@ func (r *ProviderRepo) UpdateBalanceCache(ctx context.Context, id int64, balance
 	_, err := r.db.ExecContext(ctx, `UPDATE providers SET last_balance=?, last_balance_at=COALESCE(?, last_balance_at), last_balance_error=?, updated_at=? WHERE id=?`,
 		balance, balAt, balanceErr, nowUTC(), id)
 	return err
+}
+
+// SwapBalanceAlertAt 比较并交换余额告警锁存：仅当库中值仍等于 prev 时写入 next
+// （next 为 nil 即复位），返回是否写入成功。
+//
+// 用 CAS 而不是直接覆盖：定时同步与手动刷新可能同时跑同一站点，两边都读到
+// 「未告警」时只有先写成功的一方发通知，另一方拿到 false 就不发，杜绝重复。
+// 不动 updated_at：这是告警状态，不是运营对站点的编辑。
+func (r *ProviderRepo) SwapBalanceAlertAt(ctx context.Context, id int64, prev, next *time.Time) (bool, error) {
+	if next != nil {
+		// PG 时间精度到微秒，先截断，保证下次读回来的值与这里写入的值逐位相等。
+		t := next.UTC().Truncate(time.Microsecond)
+		next = &t
+	}
+	res, err := r.db.ExecContext(ctx,
+		`UPDATE providers SET balance_alert_at=? WHERE id=? AND balance_alert_at IS NOT DISTINCT FROM ?`,
+		next, id, prev)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 // credentialsReadySQL 凭据齐备判据：缺凭据的站点连一次请求都发不出去。

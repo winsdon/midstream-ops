@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -58,9 +59,9 @@ type groupStat struct {
 // 成品字符串。刻意不再造一个 service 侧的类型别名 —— 多一层同构类型只会多一处
 // 需要同步改的字段。
 //
-//	groups   ListGroups 的结果（已按 sort_order 排好，本函数保持其顺序）
+//	groups   ListGroups 的结果（已按 sort_order 排好）
 //	points   GroupStatusTimeline 的结果（bucket 由 origin=since 分桶）
-//	excluded 要排除的分组 id
+//	include  推送范围判定（nil = 全部公开分组）
 //	now      「现在」，调用方已转成本地时区（图上要显示北京时间）
 //	window   统计窗口；<= 0 时取默认 90 分钟
 //
@@ -69,7 +70,7 @@ type groupStat struct {
 func buildStatusBoard(
 	groups []repository.PGGroup,
 	points []repository.GroupStatusTimelinePoint,
-	excluded []int64,
+	include func(id int64) bool,
 	now time.Time,
 	window time.Duration,
 ) statusimg.Board {
@@ -85,11 +86,11 @@ func buildStatusBoard(
 		block = window
 	}
 
-	// 下标映射：points 里可能出现已被过滤掉的分组（专属 / 非 active / 被排除），
-	// 查不到下标就跳过。也顺带把顺序定成 ListGroups 的顺序。
+	// 下标映射：points 里可能出现已被过滤掉的分组（专属 / 非 active / 未勾选），
+	// 查不到下标就跳过。
 	// 过滤口径与设置页的勾选列表共用 publicStatusGroups，避免两处各写一遍
 	// 「什么算公开分组」。
-	visible := publicStatusGroups(groups, excluded)
+	visible := publicStatusGroups(groups, include)
 	slotOf := make(map[int64]int, len(visible))
 	for i, g := range visible {
 		slotOf[g.ID] = i
@@ -132,13 +133,16 @@ func buildStatusBoard(
 		totals[slot].creation += p.CacheCreationTokens
 	}
 
+	order := orderByRequests(totals)
+
 	board := statusimg.Board{
 		Title:     defaultStatusPushTitle,
 		Summary:   fmt.Sprintf("%d 个渠道 · 比率近%d分钟", len(visible), int(window.Minutes())),
 		UpdatedAt: "更新 " + now.Format("01-02 15:04"),
 		Cards:     make([]statusimg.Card, 0, len(visible)),
 	}
-	for i, g := range visible {
+	for _, i := range order {
+		g := visible[i]
 		stat := totals[i]
 		sla := metrics.SLAPercent(stat.ok, stat.err)
 		cache := metrics.CacheHitRate(stat.cache, stat.creation, stat.input)
@@ -166,6 +170,46 @@ func buildStatusBoard(
 		board.Cards = append(board.Cards, card)
 	}
 	return board
+}
+
+// orderByRequests 返回按窗口内请求数（ok+err）降序的下标序列。
+//
+// 请求量大的渠道是客户最常用、最在意的，排在最前面；稳定排序保证请求量相同时
+// （包括都没流量）沿用后台 sort_order，图上的顺序不会每次推送都乱跳。
+// 单图放不下时截掉的也就是请求量最小的那批。
+func orderByRequests(totals []groupStat) []int {
+	order := make([]int, len(totals))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		ra := totals[order[a]].ok + totals[order[a]].err
+		rb := totals[order[b]].ok + totals[order[b]].err
+		return ra > rb
+	})
+	return order
+}
+
+// statusInterruptScore 低于这个健康分的色块视为「出现过中断」（橙色及更差）。
+// 错误率约 7.5% 以上就会落到这里；单纯首字慢最多扣 40 分（60 分），不算中断。
+const statusInterruptScore = 60
+
+// boardHealthy 图上所有卡片窗口内都没有中断：当前状态不是「异常」，
+// 且没有任何一个有样本的色块低于 statusInterruptScore。
+//
+// 用于决定能否对客户说「今日全程未中断」——这是承诺，宁严勿宽。
+func boardHealthy(cards []statusimg.Card) bool {
+	for _, c := range cards {
+		if c.StatusLevel == "bad" {
+			return false
+		}
+		for _, b := range c.Blocks {
+			if b.HasData && b.Score < statusInterruptScore {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // currentStatus 用**最近 2 块**判定右上角状态，反映「当前」而不是整窗平均。

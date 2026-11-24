@@ -52,6 +52,9 @@ export const creditApi = {
       http.get<ApiResponse<PaginatedData<CreditCustomer>>>('/credit/customers', { params })
     ),
 
+  getCustomer: (id: number) =>
+    unwrap<CreditCustomer>(http.get<ApiResponse<CreditCustomer>>(`/credit/customers/${id}`)),
+
   createCustomer: (payload: CustomerPayload) =>
     unwrap<CreditCustomer>(http.post<ApiResponse<CreditCustomer>>('/credit/customers', payload)),
 

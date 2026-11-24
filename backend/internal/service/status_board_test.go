@@ -277,7 +277,7 @@ func TestCurrentStatusRules(t *testing.T) {
 	}
 }
 
-// 公开分组的口径：active 且非专属；排除集生效；顺序沿用 ListGroups（sort_order）。
+// 公开分组的口径：active 且非专属；勾选集生效；请求量相同时顺序沿用 ListGroups（sort_order）。
 func TestBuildStatusBoardFiltersAndKeepsOrder(t *testing.T) {
 	groups := []repository.PGGroup{
 		group(10, "A"),
@@ -301,14 +301,15 @@ func TestBuildStatusBoardFiltersAndKeepsOrder(t *testing.T) {
 	}
 	names := []string{board.Cards[0].Name, board.Cards[1].Name, board.Cards[2].Name}
 	if names[0] != "A" || names[1] != "D" || names[2] != "E" {
-		t.Errorf("order = %v, want [A D E]（保持 ListGroups 的顺序）", names)
+		t.Errorf("order = %v, want [A D E]（请求量相同时保持 ListGroups 的顺序）", names)
 	}
 	if board.Summary != "3 个渠道 · 比率近90分钟" {
 		t.Errorf("summary = %q", board.Summary)
 	}
 
-	// 排除 D（13）：卡片消失，且它那些点也不会漏进别的卡片。
-	board = buildStatusBoard(groups, points, []int64{13}, now, window)
+	// 不勾 D（13）：卡片消失，且它那些点也不会漏进别的卡片。
+	only := StatusPushSettings{IncludedGroupIDs: []int64{10, 11, 12, 14}}
+	board = buildStatusBoard(groups, points, only.includes(), now, window)
 	if len(board.Cards) != 2 || board.Cards[0].Name != "A" || board.Cards[1].Name != "E" {
 		t.Fatalf("cards after exclusion = %+v", board.Cards)
 	}
@@ -433,6 +434,12 @@ func TestStatusPushSettingsNormalize(t *testing.T) {
 	}
 	if s.ChatIDs == nil || s.ExcludedGroupIDs == nil {
 		t.Errorf("nil slices must become empty: %+v", s)
+	}
+	if s.IncludedGroupIDs != nil {
+		t.Errorf("included nil 表示老配置，normalize 不能把它改成空切片（那会变成一个都不推）")
+	}
+	if s.FooterOK != DefaultStatusPushFooterOK || s.FooterDegraded != DefaultStatusPushFooterDegraded {
+		t.Errorf("空底部文案应回落默认: %q / %q", s.FooterOK, s.FooterDegraded)
 	}
 
 	s = StatusPushSettings{

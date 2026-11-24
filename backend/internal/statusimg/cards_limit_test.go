@@ -41,7 +41,7 @@ func TestMaxCardsForSafeHeightIsExactAndSelfConsistent(t *testing.T) {
 			Summary:   "99 个渠道 · 比率近90分钟",
 			UpdatedAt: "更新 10-17 00:00",
 			Note:      "每块 11.25 分钟 · SLA 排除业务限制与忽略状态码 · 与稳定性页同口径",
-			Truncated: "共 99 个渠道，图中仅显示前 99 个（其余请在上方排除列表里去掉）",
+			Truncated: "共 99 个渠道，图中仅显示请求量最大的前 99 个（可在推送分组里少勾几个）",
 			Cards:     make([]Card, cards),
 		}
 	}
@@ -88,7 +88,10 @@ func TestFooterNoticesFitFullWidth(t *testing.T) {
 	// 所以刻意把字面量写全，而不是引用 service 的常量）
 	notices := []string{
 		"每块 11.25 分钟 · SLA 排除业务限制与忽略状态码 · 与稳定性页同口径",
-		"共 99 个渠道，图中仅显示前 62 个（其余请在上方排除列表里去掉）",
+		"共 99 个渠道，图中仅显示请求量最大的前 62 个（可在推送分组里少勾几个）",
+		// 底部默认文案（service.DefaultStatusPushFooterOK / Degraded，去掉 emoji 后上图）
+		"SupeAi 今日全程未中断，安心接入，持续稳定。护航你每一刻都在赚钱，从来不是口号，而是 SupeAi 每天的行动。",
+		"SupeAi 安心接入，持续稳定。护航你每一刻都在赚钱，从来不是口号，而是 SupeAi 每天的行动。",
 	}
 	avail := float64(outW) - s(2*pad)
 	face := mustMetaFace(t)

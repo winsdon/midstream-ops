@@ -48,13 +48,7 @@ func (d *DingTalk) Send(ctx context.Context, msg Message) error {
 		webhook += sep + "timestamp=" + ts + "&sign=" + sign
 	}
 
-	body, _ := json.Marshal(map[string]any{
-		"msgtype": "markdown",
-		"markdown": map[string]string{
-			"title": msg.Title,
-			"text":  "### " + msg.Title + "\n\n" + msg.Text,
-		},
-	})
+	body, _ := json.Marshal(renderDingTalk(msg))
 	return postJSON(ctx, webhook, body, func(raw []byte) error {
 		var r struct {
 			ErrCode int    `json:"errcode"`
@@ -84,10 +78,7 @@ func (f *Feishu) Name() string { return "feishu" }
 
 // Send 发送文本消息。
 func (f *Feishu) Send(ctx context.Context, msg Message) error {
-	payload := map[string]any{
-		"msg_type": "text",
-		"content":  map[string]string{"text": msg.Title + "\n" + msg.Text},
-	}
+	payload := renderFeishu(msg)
 	// 签名：timestamp + "\n" + secret 作为 HmacSHA256 的 key，空串为签名内容
 	if f.cfg.Secret != "" {
 		ts := strconv.FormatInt(time.Now().Unix(), 10)
@@ -132,10 +123,9 @@ func (t *Telegram) Name() string { return "telegram" }
 // Send 发送文本消息。
 func (t *Telegram) Send(ctx context.Context, msg Message) error {
 	api := telegramAPIBase + "/bot" + t.cfg.BotToken + "/sendMessage"
-	body, _ := json.Marshal(map[string]any{
-		"chat_id": t.cfg.ChatID,
-		"text":    msg.Title + "\n" + msg.Text,
-	})
+	payload := renderTelegram(msg)
+	payload["chat_id"] = t.cfg.ChatID
+	body, _ := json.Marshal(payload)
 	return postJSON(ctx, api, body, checkTelegramResp)
 }
 

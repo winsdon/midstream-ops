@@ -49,6 +49,8 @@ export interface CreditCustomer {
   user_balance_at: string | null
   /** 相对有效阈值（客户覆盖或全局）是否偏低；与通知开关无关 */
   below_balance_threshold: boolean
+  /** 本客户告警渠道；空 = 跟随设置页全局渠道 */
+  notify_channels: string[]
 }
 
 export interface CreditLedgerEntry {
@@ -91,6 +93,8 @@ export interface CustomerPayload {
   credit_limit: number
   low_balance_threshold: number
   status: CustomerStatus
+  /** 省略 = 不修改；[] = 跟随全局 */
+  notify_channels?: string[]
 }
 
 /**

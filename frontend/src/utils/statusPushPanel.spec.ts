@@ -43,10 +43,10 @@ describe('StatusPushPanel 保存守卫', () => {
     expect(panelSource.slice(idx, idx + 160)).toMatch(/load\(\)/)
   })
 
-  it('预览传的是表单当前值（未保存的窗口/排除改动也要生效）', () => {
+  it('预览传的是表单当前值（未保存的窗口/勾选改动也要生效）', () => {
     const previewBody = panelSource.slice(panelSource.indexOf('async function loadPreview()'))
     const body = previewBody.slice(0, previewBody.indexOf('\n}'))
     expect(body).toContain('windowMinutes')
-    expect(body).toContain('excludedGroupIds')
+    expect(body).toContain('includedGroupIds')
   })
 })

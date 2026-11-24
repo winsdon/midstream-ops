@@ -106,7 +106,7 @@ func computeMaxSafeCards() int {
 			Summary: "99 个渠道 · 比率近90分钟",
 			// 最坏情形：两行脚注都在（推送时一定会有 Note，裁剪时还会有 Truncated）
 			Note:      "每块 11.25 分钟 · SLA 排除业务限制与忽略状态码 · 与稳定性页同口径",
-			Truncated: "共 99 个渠道，图中仅显示前 99 个（其余请在上方排除列表里去掉）",
+			Truncated: "共 99 个渠道，图中仅显示请求量最大的前 99 个（可在推送分组里少勾几个）",
 			Cards:     make([]Card, n),
 		}
 		return b

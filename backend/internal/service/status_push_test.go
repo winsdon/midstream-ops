@@ -232,9 +232,10 @@ func TestPublicStatusGroupsKeepsOrderAndFilters(t *testing.T) {
 	if len(got) != 3 || got[0].ID != 10 || got[1].ID != 13 || got[2].ID != 14 {
 		t.Fatalf("groups = %+v, want [10 13 14]（保持输入顺序）", got)
 	}
-	got = publicStatusGroups(groups, []int64{13})
+	only := StatusPushSettings{IncludedGroupIDs: []int64{14, 10, 11}}
+	got = publicStatusGroups(groups, only.includes())
 	if len(got) != 2 || got[0].ID != 10 || got[1].ID != 14 {
-		t.Fatalf("excluded groups = %+v, want [10 14]", got)
+		t.Fatalf("included groups = %+v, want [10 14]（专属分组即使勾了也不推）", got)
 	}
 }
 
@@ -270,7 +271,8 @@ func TestTruncationNoticeMentionsBothNumbers(t *testing.T) {
 
 	// caption 也要带上总数（小屏缩略图可能盖住图上的说明行）
 	caption := statusPushCaption("渠道状态", 62, 90*time.Minute, DefaultIgnoredStatusCodes)
-	caption += "\n（公开渠道共 99 个，图仅显示前 62 个）"
+	caption = statusPushFooterIcon + strings.Repeat("长", statusPushMaxFooterRunes) + "\n" + caption
+	caption += "\n（所选渠道共 99 个，图仅显示请求量最大的前 62 个）"
 	if n := len([]rune(caption)); n >= telegramCaptionMaxRunes {
 		t.Errorf("caption 长度 %d 必须 < %d", n, telegramCaptionMaxRunes)
 	}

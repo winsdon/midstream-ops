@@ -219,6 +219,11 @@
           <p class="mt-1 text-xs text-gray-400">{{ t('credit.lowBalanceThresholdHint') }}</p>
         </div>
         <div>
+          <label class="input-label">{{ t('credit.notifyChannels') }}</label>
+          <NotifyChannelPicker v-model="form.notify_channels" :options="ALL_NOTIFY_CHANNELS" :enabled="enabledChannels" follow-global />
+          <p class="mt-1 text-xs text-gray-400">{{ t('credit.notifyChannelsHint') }}</p>
+        </div>
+        <div>
           <label class="input-label">{{ t('credit.note') }}</label>
           <input v-model.trim="form.note" class="input" />
         </div>
@@ -265,6 +270,10 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
+import NotifyChannelPicker from '@/components/common/NotifyChannelPicker.vue'
+import { useEnabledNotifyChannels } from '@/composables/useEnabledNotifyChannels'
+import { ALL_NOTIFY_CHANNELS } from '@/utils/notifyChannels'
 import { creditApi } from '@/api/credit'
 import { errorMessage } from '@/api/client'
 import { minutesSince } from '@/utils/format'
@@ -346,8 +355,11 @@ const form = reactive({
   admin_note: '',
   credit_limit: 0,
   low_balance_threshold: 0,
-  status: 'active' as CustomerStatus
+  status: 'active' as CustomerStatus,
+  notify_channels: [] as string[]
 })
+const { enabled: enabledChannels } = useEnabledNotifyChannels()
+const route = useRoute()
 
 // 归档在表单里是个复选框，比让用户从下拉里选 archived 更直白
 const formArchived = computed({
@@ -507,7 +519,8 @@ function openCreate() {
     admin_note: '',
     credit_limit: 0,
     low_balance_threshold: 0,
-    status: 'active' as CustomerStatus
+    status: 'active' as CustomerStatus,
+    notify_channels: []
   })
   showForm.value = true
   loadUsers()
@@ -524,7 +537,8 @@ function openEdit(c: CreditCustomer) {
     admin_note: c.admin_note,
     credit_limit: c.credit_limit,
     low_balance_threshold: c.low_balance_threshold,
-    status: c.status
+    status: c.status,
+    notify_channels: [...(c.notify_channels || [])]
   })
   showForm.value = true
 }
@@ -601,8 +615,20 @@ function onCustomerUpdated(updated: CreditCustomer) {
   loadSummary()
 }
 
+// 通知卡片「在监控后台查看」带 ?id=：直接打开该客户的台账
+async function openFromQuery() {
+  const id = Number(route.query.id)
+  if (!id) return
+  try {
+    openLedger(await creditApi.getCustomer(id))
+  } catch (e) {
+    app.showError(errorMessage(e))
+  }
+}
+
 onMounted(() => {
   loadCustomers()
   loadSummary()
+  openFromQuery()
 })
 </script>

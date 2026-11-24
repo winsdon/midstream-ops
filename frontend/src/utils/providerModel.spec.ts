@@ -31,6 +31,7 @@ function provider(overrides: Partial<Provider> & { name: string }): Provider {
     probe_enabled: false,
     ignore_balance_alert: false,
     self_operated: false,
+    notify_channels: [],
     account_count: 0,
     created_at: '',
     ...overrides

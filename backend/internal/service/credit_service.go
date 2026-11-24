@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"sub2api-account-monitor/internal/notify"
 	"sub2api-account-monitor/internal/repository"
 )
 
@@ -49,6 +50,8 @@ type UserBalanceAlertEvent struct {
 	Balance      float64
 	Threshold    float64
 	Reminder     bool
+	// NotifyChannels 客户自选渠道；空 = 跟随全局 user_balance_notify_channels。
+	NotifyChannels []string
 }
 
 // CreditService 授信台账编排。
@@ -108,6 +111,13 @@ func validateCustomerParams(p *repository.CustomerParams) error {
 		return fmt.Errorf("%w: low_balance_threshold 不能为负", ErrInvalidInput)
 	}
 	p.LowBalanceThreshold = roundAmount(p.LowBalanceThreshold)
+	if p.NotifyChannels != nil {
+		list := repository.CleanChannels(*p.NotifyChannels)
+		if err := notify.ValidateChannels(list); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		p.NotifyChannels = &list
+	}
 	return nil
 }
 
@@ -317,6 +327,8 @@ type CreditAlertEvent struct {
 	Outstanding  float64
 	Available    float64
 	Band         int // 80 | 100
+	// NotifyChannels 客户自选渠道；空 = 跟随全局 credit_notify_channels。
+	NotifyChannels []string
 }
 
 // creditBand 按敞口/额度比计算告警档位。未授信（limit ≤ 0）恒为 0。
@@ -378,6 +390,8 @@ func (s *CreditService) evaluateAlert(ctx context.Context, c *repository.Custome
 		Outstanding:  c.Outstanding,
 		Available:    c.Available(),
 		Band:         band,
+
+		NotifyChannels: c.NotifyChannels,
 	})
 }
 
@@ -477,5 +491,7 @@ func (s *CreditService) applyUserBalance(ctx context.Context, c *repository.Cust
 		Balance:      balance,
 		Threshold:    th,
 		Reminder:     reminder,
+
+		NotifyChannels: c.NotifyChannels,
 	})
 }

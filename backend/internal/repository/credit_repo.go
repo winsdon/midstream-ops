@@ -56,6 +56,9 @@ type Customer struct {
 	UserBalanceAt         *time.Time
 	UserBalanceAlertLevel int        // 0 在阈值上 / 1 已跌破
 	UserBalanceAlertAt    *time.Time // 最近一次发出通知的时刻
+
+	// NotifyChannels 本客户告警走哪些渠道；空 = 跟随全局（授信 / 客户余额各自的全局渠道）。
+	NotifyChannels []string
 }
 
 // Available 可用额度。未授信（CreditLimit ≤ 0）时恒为 0。
@@ -127,7 +130,8 @@ func NewCreditRepo(s *Store, box *secretbox.Box) *CreditRepo {
 
 const customerCols = `id, sub2api_user_id, display_name, email, note, admin_note,
 	credit_limit, outstanding, status, alert_level, alert_at, last_entry_at, created_at, updated_at,
-	low_balance_threshold, user_balance, user_balance_at, user_balance_alert_level, user_balance_alert_at`
+	low_balance_threshold, user_balance, user_balance_at, user_balance_alert_level, user_balance_alert_at,
+	notify_channels`
 
 // scanCustomer 扫描一行客户。
 // 注意：Scan 参数顺序与 customerCols 是手工维持的隐式契约，无编译期保护，
@@ -136,11 +140,13 @@ func scanCustomer(row interface{ Scan(...any) error }) (*Customer, error) {
 	var lastEntryAt, alertAt sql.NullTime
 	var userBalance sql.NullFloat64
 	var userBalanceAt, userBalanceAlertAt sql.NullTime
+	var notifyChannels string
 	var c Customer
 	err := row.Scan(&c.ID, &c.Sub2apiUserID, &c.DisplayName, &c.Email, &c.Note, &c.AdminNote,
 		&c.CreditLimit, &c.Outstanding, &c.Status, &c.AlertLevel, &alertAt, &lastEntryAt,
 		&c.CreatedAt, &c.UpdatedAt,
-		&c.LowBalanceThreshold, &userBalance, &userBalanceAt, &c.UserBalanceAlertLevel, &userBalanceAlertAt)
+		&c.LowBalanceThreshold, &userBalance, &userBalanceAt, &c.UserBalanceAlertLevel, &userBalanceAlertAt,
+		&notifyChannels)
 	if err != nil {
 		return nil, err
 	}
@@ -149,6 +155,7 @@ func scanCustomer(row interface{ Scan(...any) error }) (*Customer, error) {
 	c.UserBalance = floatPtr(userBalance)
 	c.UserBalanceAt = timePtr(userBalanceAt)
 	c.UserBalanceAlertAt = timePtr(userBalanceAlertAt)
+	c.NotifyChannels = DecodeChannels(notifyChannels)
 	return &c, nil
 }
 
@@ -319,6 +326,16 @@ type CustomerParams struct {
 	CreditLimit         float64
 	LowBalanceThreshold float64
 	Status              string
+	// NotifyChannels nil = 新建时为空（跟随全局）、编辑时不修改。
+	NotifyChannels *[]string
+}
+
+// channelsOrEmpty 新建时 nil 渠道按空数组落库。
+func (p CustomerParams) channelsOrEmpty() []string {
+	if p.NotifyChannels == nil {
+		return nil
+	}
+	return *p.NotifyChannels
 }
 
 // CreateCustomer 新建客户。sub2api_user_id 唯一，重复时返回 ErrDuplicate。
@@ -329,10 +346,10 @@ func (r *CreditRepo) CreateCustomer(ctx context.Context, p CustomerParams) (*Cus
 	var id int64
 	err := r.db.QueryRowContext(ctx, `
 		INSERT INTO customers (sub2api_user_id, display_name, email, note, admin_note,
-			credit_limit, low_balance_threshold, status, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			credit_limit, low_balance_threshold, status, notify_channels, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
 		p.Sub2apiUserID, p.DisplayName, p.Email, p.Note, p.AdminNote,
-		p.CreditLimit, p.LowBalanceThreshold, p.Status, nowUTC(), nowUTC()).Scan(&id)
+		p.CreditLimit, p.LowBalanceThreshold, p.Status, EncodeChannels(p.channelsOrEmpty()), nowUTC(), nowUTC()).Scan(&id)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrDuplicate
@@ -365,6 +382,12 @@ func (r *CreditRepo) UpdateCustomer(ctx context.Context, id int64, p CustomerPar
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return nil, ErrNotFound
+	}
+	if p.NotifyChannels != nil {
+		if _, err := r.db.ExecContext(ctx, `UPDATE customers SET notify_channels=? WHERE id=?`,
+			EncodeChannels(*p.NotifyChannels), id); err != nil {
+			return nil, err
+		}
 	}
 	return r.GetCustomer(ctx, id)
 }

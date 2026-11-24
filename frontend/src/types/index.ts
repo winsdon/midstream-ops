@@ -50,6 +50,8 @@ export interface Provider {
   ignore_balance_alert: boolean
   /** 自营站：上游实扣是左手倒右手，不计入成本；真实支出改记运营成本 */
   self_operated: boolean
+  /** 本站告警渠道（feishu|dingtalk|telegram|email）；空 = 跟随全局 */
+  notify_channels: string[]
   last_balance?: number | null
   last_balance_at?: string | null
   last_balance_error?: string | null
@@ -148,6 +150,10 @@ export interface StrategySettings {
   default_user_balance_threshold: number
   user_balance_notify_channels: string[]
   user_balance_template: string
+  /** 余额跌破后仍偏低的提醒间隔（小时）；0 = 只在跌破时发一次 */
+  balance_remind_hours: number
+  /** 监控后台访问地址，通知卡片里「在监控后台查看」按钮用；空 = 不出按钮 */
+  console_url: string
 }
 
 // GET /settings/strategy 的响应：策略本体 + 后端下发的默认模板与可用渠道
@@ -164,13 +170,26 @@ export interface NotifyChannels {
   dingtalk: { enabled: boolean; webhook: string; has_secret: boolean }
   feishu: { enabled: boolean; webhook: string; has_secret: boolean }
   telegram: { enabled: boolean; chat_id: string; has_bot_token: boolean }
+  email: EmailChannelConfig & { has_password: boolean }
 }
 
-// 保存请求：secret/bot_token 为 null 时后端保留原值
+/** SMTP 邮件渠道（收件人是全局的；对象级只选是否发邮件） */
+export interface EmailChannelConfig {
+  enabled: boolean
+  host: string
+  port: number
+  security: 'ssl' | 'starttls' | 'none' | ''
+  username: string
+  from: string
+  to: string[]
+}
+
+// 保存请求：secret/bot_token/password 为 null 时后端保留原值
 export interface NotifyChannelsPayload {
   dingtalk: { enabled: boolean; webhook: string; secret?: string | null }
   feishu: { enabled: boolean; webhook: string; secret?: string | null }
   telegram: { enabled: boolean; bot_token?: string | null; chat_id: string }
+  email: EmailChannelConfig & { password?: string | null }
 }
 
 // ---- 渠道状态图定时推送（Telegram）----
@@ -180,8 +199,13 @@ export interface StatusPushSettings {
   interval_minutes: number
   window_minutes: number
   chat_ids: string[]
-  excluded_group_ids: number[]
+  /** 推送哪些分组（勾选了才推）；老配置为 null，以 StatusPushInfo.included_group_ids 为准 */
+  included_group_ids: number[] | null
   title: string
+  /** 所选分组全部正常时的底部文案 */
+  footer_ok: string
+  /** 有异常时的底部文案 */
+  footer_degraded: string
 }
 
 /** 可推送的分组选项；后端已按 sort_order 排好，前端不再重排 */
@@ -213,7 +237,8 @@ export interface StatusPushInfo {
   settings: StatusPushSettings
   target_chat_ids: string[]
   available_groups: StatusPushGroupOption[]
-  excluded_group_ids: number[]
+  /** 当前推送范围（老配置由后端按排除集换算），表单以它为准 */
+  included_group_ids: number[]
   telegram_bot_token_set: boolean
   last_push: StatusPushLastPush | null
   interval_options: number[]

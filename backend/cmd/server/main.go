@@ -111,7 +111,7 @@ func main() {
 		log.Fatalf("加载系统设置失败: %v", err)
 	}
 	notifier := notify.NewManager(settingsSvc.Channels())
-	alertSvc := service.NewAlertService(settingsSvc, notifier)
+	alertSvc := service.NewAlertService(settingsSvc, notifier, providerRepo)
 
 	// 授信台账（本地记账 + 人工执行；系统永不写上游，见 migrations_pg/001_init_pg.sql）
 	// box 同时用于 KYC 的 PII 加解密 —— 未配置密钥时身份证号等会明文落库。
