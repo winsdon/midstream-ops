@@ -16,33 +16,20 @@
       </div>
 
       <p class="rounded-lg bg-blue-50 px-3 py-2 text-xs text-blue-700 dark:bg-blue-900/20 dark:text-blue-400">
-        ⓘ {{ t('reconcile.hint', { tol: displayMoney(summary?.tolerance ?? 0), tolCny: displayMoney((summary?.tolerance ?? 0) * rate) }) }}
+        ⓘ {{ t('reconcile.hint', { hours: summary?.interval_hours ?? 3, tol: displayMoney(summary?.tolerance ?? 0), tolCny: displayMoney((summary?.tolerance ?? 0) * rate) }) }}
+      </p>
+      <p v-if="summary && !summary.enabled" class="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:bg-amber-900/20 dark:text-amber-400">
+        ⚠ {{ t('reconcile.disabled') }}
       </p>
 
-      <!-- Tab + 操作 -->
-      <div class="flex flex-wrap items-center gap-2">
-        <button
-          v-for="tb in TABS" :key="tb"
-          type="button"
-          class="rounded-lg px-3 py-1.5 text-sm font-medium transition-colors"
-          :class="tab === tb ? 'bg-primary-600 text-white' : 'text-gray-600 hover:bg-gray-100 dark:text-dark-300 dark:hover:bg-dark-700'"
-          @click="tab = tb"
-        >
-          {{ t(`reconcile.tabs.${tb}`) }}
-          <span v-if="tb === 'events' && (summary?.open_anomalies ?? 0) > 0" class="ml-1 rounded-full bg-red-500 px-1.5 text-xs text-white">{{ summary?.open_anomalies }}</span>
+      <div class="flex justify-end">
+        <button type="button" class="btn btn-primary text-sm" @click="openForm(null)">
+          <Icon name="plus" size="sm" class="mr-1" />{{ t('reconcile.addRecharge') }}
         </button>
-        <div class="ml-auto flex items-center gap-2">
-          <button type="button" class="btn btn-secondary text-sm" :disabled="rescanning" :title="t('reconcile.rescanHint')" @click="rescan">
-            <Icon name="sync" size="sm" class="mr-1" />{{ rescanning ? t('common.loading') : t('reconcile.rescan') }}
-          </button>
-          <button v-if="tab === 'recharges'" type="button" class="btn btn-primary text-sm" @click="openForm(null)">
-            <Icon name="plus" size="sm" class="mr-1" />{{ t('reconcile.addRecharge') }}
-          </button>
-        </div>
       </div>
 
       <!-- 登记 / 修改充值 -->
-      <form v-if="tab === 'recharges' && showForm" class="space-y-3 rounded-lg border border-gray-200 p-3 dark:border-dark-700" @submit.prevent="submit">
+      <form v-if="showForm" class="space-y-3 rounded-lg border border-gray-200 p-3 dark:border-dark-700" @submit.prevent="submit">
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div>
             <label class="input-label">{{ t('reconcile.paidCny') }}</label>
@@ -63,6 +50,7 @@
           <label class="input-label">{{ t('reconcile.note') }}</label>
           <input v-model.trim="form.note" class="input" maxlength="500" :placeholder="t('reconcile.notePlaceholder')" />
         </div>
+        <p v-if="editingId" class="text-xs text-amber-600 dark:text-amber-400">{{ t('reconcile.editResetHint') }}</p>
         <p v-if="formError" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600 dark:bg-red-900/30 dark:text-red-400">{{ formError }}</p>
         <div class="flex justify-end gap-2">
           <button type="button" class="btn btn-secondary text-sm" @click="showForm = false">{{ t('common.cancel') }}</button>
@@ -70,104 +58,118 @@
         </div>
       </form>
 
-      <!-- 充值记录 -->
-      <div v-if="tab === 'recharges'" class="table-wrapper">
+      <!-- 充值记录（每行可展开对账明细） -->
+      <div class="table-wrapper">
         <table class="table">
           <thead>
             <tr>
               <th>{{ t('reconcile.occurredAt') }}</th>
               <th class="text-right">{{ t('reconcile.paidCny') }}</th>
               <th class="text-right">{{ t('reconcile.expected') }}</th>
+              <th class="text-right">{{ t('reconcile.balanceBefore') }}</th>
               <th class="text-right">{{ t('reconcile.credited') }}</th>
-              <th class="text-right">{{ t('reconcile.shortfall') }}</th>
+              <th class="text-right">{{ t('reconcile.anchorBalance') }}</th>
               <th>{{ t('reconcile.status') }}</th>
-              <th class="text-right">{{ t('reconcile.actualRate') }}</th>
+              <th>{{ t('reconcile.checks') }}</th>
               <th>{{ t('reconcile.note') }}</th>
               <th>{{ t('common.actions') }}</th>
             </tr>
           </thead>
           <tbody>
-            <TableState :loading="loading" :empty="!recharges.length" :colspan="9" icon="creditCard" />
-            <tr v-for="r in recharges" :key="r.id">
-              <td class="whitespace-nowrap text-xs">{{ r.occurred_at }}</td>
-              <td class="text-right">¥{{ displayMoney(r.paid_cny) }}</td>
-              <td class="text-right">{{ displayMoney(r.credited_expected) }}</td>
-              <td class="text-right">{{ r.status === 'unknown' ? '-' : displayMoney(r.credited) }}</td>
-              <!-- .table td 的全局文字色会盖过 td 上的颜色类，着色放在 span 上 -->
-              <td class="text-right">
-                <span :class="r.status === 'short' || r.status === 'missing' ? 'font-semibold text-red-600 dark:text-red-400' : 'text-gray-400'">
-                  {{ r.status === 'unknown' || r.shortfall <= 0 ? '-' : displayMoney(r.shortfall) }}
-                </span>
-              </td>
-              <td>
-                <Badge :variant="rechargeStatusVariant(r.status)">{{ t(`reconcile.statuses.${r.status}`) }}</Badge>
-              </td>
-              <td class="text-right text-xs" :class="r.rate_mismatch ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500'" :title="r.rate_mismatch ? t('reconcile.rateMismatch', { rate }) : ''">
-                {{ r.actual_rate.toFixed(4) }}<span v-if="r.rate_mismatch"> ⚠</span>
-              </td>
-              <td class="max-w-[200px] truncate text-sm" :title="r.note">{{ r.note || '-' }}</td>
-              <td class="whitespace-nowrap">
-                <button class="rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700" @click="openForm(r)">{{ t('common.edit') }}</button>
-                <button class="rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20" @click="pendingDelete = r">{{ t('common.delete') }}</button>
-              </td>
-            </tr>
+            <TableState :loading="loading" :empty="!recharges.length" :colspan="10" icon="creditCard" />
+            <template v-for="r in recharges" :key="r.id">
+              <tr>
+                <td class="whitespace-nowrap text-xs">{{ r.occurred_at }}</td>
+                <td class="text-right">¥{{ displayMoney(r.paid_cny) }}</td>
+                <td class="text-right">
+                  {{ displayMoney(r.credited_expected) }}
+                  <p class="text-xs" :class="r.rate_mismatch ? 'text-amber-600 dark:text-amber-400' : 'text-gray-400'" :title="r.rate_mismatch ? t('reconcile.rateMismatch', { rate }) : ''">
+                    {{ t('reconcile.actualRate') }} {{ r.actual_rate.toFixed(4) }}<span v-if="r.rate_mismatch"> ⚠</span>
+                  </p>
+                </td>
+                <td class="text-right">{{ r.balance_before == null ? '-' : displayMoney(r.balance_before) }}</td>
+                <td class="text-right">
+                  <span :class="r.status === 'short' ? 'font-semibold text-red-600 dark:text-red-400' : ''">
+                    {{ r.credited_actual == null ? '-' : displayMoney(r.credited_actual) }}
+                  </span>
+                  <p v-if="r.arrived_at" class="text-xs text-gray-400">{{ r.arrived_at.slice(5, 16) }}</p>
+                </td>
+                <td class="text-right">{{ r.anchor_balance == null ? '-' : displayMoney(r.anchor_balance) }}</td>
+                <td class="whitespace-nowrap">
+                  <Badge :variant="rechargeStatusVariant(r.status)">{{ t(`reconcile.statuses.${r.status}`) }}</Badge>
+                  <p v-if="r.status === 'short' || r.status === 'missing'" class="mt-1 text-xs font-semibold text-red-600 dark:text-red-400">
+                    {{ t('reconcile.shortBy', { amount: displayMoney(r.shortfall) }) }}
+                  </p>
+                </td>
+                <td class="whitespace-nowrap text-xs">
+                  <button
+                    v-if="r.check_count > 0"
+                    type="button"
+                    class="flex items-center gap-1 rounded px-1.5 py-0.5 text-primary-600 hover:bg-primary-50 dark:text-primary-400 dark:hover:bg-primary-900/20"
+                    @click="toggleChecks(r)"
+                  >
+                    <Icon :name="expandedId === r.id ? 'chevronUp' : 'chevronDown'" size="xs" />
+                    {{ t('reconcile.checkCount', { n: r.check_count }) }}
+                  </button>
+                  <span v-else class="text-gray-400">{{ r.arrived_at ? t('reconcile.noChecksYet') : '-' }}</span>
+                  <span v-if="r.open_deductions > 0" class="mt-1 block font-semibold text-red-600 dark:text-red-400">
+                    {{ t('reconcile.openDeductions', { n: r.open_deductions, amount: displayMoney(r.deduction_total) }) }}
+                  </span>
+                </td>
+                <td class="max-w-[180px] truncate text-sm" :title="r.note">{{ r.note || '-' }}</td>
+                <td class="whitespace-nowrap">
+                  <button class="rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700" @click="openForm(r)">{{ t('common.edit') }}</button>
+                  <button class="rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20" @click="pendingDelete = r">{{ t('common.delete') }}</button>
+                </td>
+              </tr>
+              <!-- 对账明细 -->
+              <tr v-if="expandedId === r.id">
+                <td colspan="10" class="bg-gray-50 !p-3 dark:bg-dark-800/50">
+                  <table class="table">
+                    <thead>
+                      <tr>
+                        <th>{{ t('reconcile.checkpointAt') }}</th>
+                        <th class="text-right">{{ t('reconcile.theoretical') }}</th>
+                        <th class="text-right">{{ t('reconcile.actual') }}</th>
+                        <th class="text-right">{{ t('reconcile.periodSpend') }}</th>
+                        <th class="text-right">{{ t('reconcile.diff') }}</th>
+                        <th class="text-right">{{ t('reconcile.periodChange') }}</th>
+                        <th>{{ t('reconcile.status') }}</th>
+                        <th>{{ t('common.actions') }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <TableState :loading="checksLoading" :empty="!checks.length" :colspan="8" icon="shield" />
+                      <tr v-for="c in checks" :key="c.id">
+                        <td class="whitespace-nowrap text-xs" :title="t('reconcile.snapshotAt', { at: c.snapshot_at })">{{ c.checkpoint_at.slice(0, 16) }}</td>
+                        <td class="text-right">{{ displayMoney(c.theoretical) }}</td>
+                        <td class="text-right">{{ displayMoney(c.actual) }}</td>
+                        <td class="text-right">{{ displayMoney(c.period_spend) }}</td>
+                        <td class="text-right">{{ displayMoney(c.diff) }}</td>
+                        <td class="text-right">
+                          <span :class="changeClass(c)">{{ c.period_change > 0 ? '+' : '' }}{{ displayMoney(c.period_change) }}</span>
+                          <p v-if="c.status === 'deduction'" class="text-xs text-gray-400">≈¥{{ displayMoney(-c.period_change * rate) }}</p>
+                        </td>
+                        <td class="whitespace-nowrap text-xs">
+                          <Badge :variant="checkStatusVariant(c.status)">{{ t(`reconcile.checkStatuses.${c.status}`) }}</Badge>
+                          <span v-if="c.status === 'deduction' && c.acked" class="ml-1 text-gray-400">{{ t('reconcile.acked') }}</span>
+                          <p v-if="c.note" class="mt-1 max-w-[180px] truncate text-gray-500" :title="c.note">{{ c.note }}</p>
+                        </td>
+                        <td>
+                          <button
+                            v-if="c.status === 'deduction' && !c.acked"
+                            class="rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700"
+                            @click="openAck(c)"
+                          >{{ t('reconcile.ack') }}</button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </td>
+              </tr>
+            </template>
           </tbody>
         </table>
-      </div>
-
-      <!-- 余额异动 -->
-      <div v-else class="space-y-2">
-        <label class="flex items-center gap-2 text-sm text-gray-600 dark:text-dark-300">
-          <input v-model="anomaliesOnly" type="checkbox" class="rounded" />
-          {{ t('reconcile.anomaliesOnly') }}
-        </label>
-        <div class="table-wrapper">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>{{ t('reconcile.window') }}</th>
-                <th>{{ t('reconcile.kind') }}</th>
-                <th class="text-right">{{ t('reconcile.amount') }}</th>
-                <th class="text-right">{{ t('reconcile.balanceChange') }}</th>
-                <th class="text-right">{{ t('reconcile.consumedChange') }}</th>
-                <th>{{ t('reconcile.status') }}</th>
-                <th>{{ t('common.actions') }}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <TableState :loading="loading" :empty="!visibleEvents.length" :colspan="7" icon="shield" />
-              <tr v-for="e in visibleEvents" :key="e.id">
-                <td class="whitespace-nowrap text-xs">{{ e.from_at }}<br />~ {{ e.to_at }}</td>
-                <td><Badge :variant="eventKindVariant(e.kind)">{{ t(`reconcile.kinds.${e.kind}`) }}</Badge></td>
-                <td class="text-right">
-                  <span class="font-semibold" :class="e.kind === 'credit' ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'">
-                    {{ e.kind === 'credit' ? '+' : '-' }}{{ displayMoney(e.amount) }}
-                  </span>
-                  <p class="text-xs text-gray-400">≈¥{{ displayMoney(e.amount * rate) }}</p>
-                </td>
-                <td class="whitespace-nowrap text-right text-xs">{{ displayMoney(e.balance_before) }} → {{ displayMoney(e.balance_after) }}</td>
-                <td class="whitespace-nowrap text-right text-xs">{{ displayMoney(e.consumed_before) }} → {{ displayMoney(e.consumed_after) }}</td>
-                <td class="text-xs">
-                  <template v-if="e.kind === 'credit'">
-                    <span v-if="e.unclaimed > 0" class="text-amber-600 dark:text-amber-400">{{ t('reconcile.unclaimed', { amount: displayMoney(e.unclaimed) }) }}</span>
-                    <span v-else class="text-gray-400">{{ t('reconcile.claimed') }}</span>
-                  </template>
-                  <template v-else>
-                    <Badge :variant="e.status === 'open' ? 'danger' : 'gray'">{{ t(`reconcile.eventStatus.${e.status}`) }}</Badge>
-                    <p v-if="e.note" class="mt-1 max-w-[180px] truncate text-gray-500" :title="e.note">{{ e.note }}</p>
-                  </template>
-                </td>
-                <td>
-                  <button
-                    v-if="e.kind !== 'credit' && e.status === 'open'"
-                    class="rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700"
-                    @click="openAck(e)"
-                  >{{ t('reconcile.ack') }}</button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
       </div>
     </div>
 
@@ -204,14 +206,14 @@ import TableState from '@/components/common/TableState.vue'
 import Badge from '@/components/common/Badge.vue'
 import Icon from '@/components/icons/Icon.vue'
 import {
-  eventKindVariant,
+  checkStatusVariant,
   expectedFromPaid,
-  localInputToRFC3339,
   isoToLocalInput,
+  localInputToRFC3339,
   rechargeStatusVariant,
   toLocalInput
 } from '@/utils/reconcileModel'
-import type { BalanceEvent, Provider, ReconcileSummary, UpstreamRecharge } from '@/types'
+import type { Provider, RechargeCheck, ReconcileSummary, UpstreamRecharge } from '@/types'
 
 const props = defineProps<{
   show: boolean
@@ -220,24 +222,21 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void
-  /** 异常确认 / 回扫后通知父组件刷新列表角标 */
+  /** 确认异常 / 增删改充值后通知父组件刷新列表角标 */
   (e: 'changed'): void
 }>()
-
-const TABS = ['recharges', 'events'] as const
-type Tab = (typeof TABS)[number]
 
 const { t } = useI18n()
 const app = useAppStore()
 const { displayMoney } = usePrivacyMoney()
 
-const tab = ref<Tab>('recharges')
 const summary = ref<ReconcileSummary | null>(null)
 const recharges = ref<UpstreamRecharge[]>([])
-const events = ref<BalanceEvent[]>([])
 const loading = ref(false)
-const rescanning = ref(false)
-const anomaliesOnly = ref(true)
+
+const expandedId = ref<number | null>(null)
+const checks = ref<RechargeCheck[]>([])
+const checksLoading = ref(false)
 
 const showForm = ref(false)
 const saving = ref(false)
@@ -252,14 +251,10 @@ const form = reactive<{ paid_cny: number | null; credited_expected: number | nul
 })
 
 const pendingDelete = ref<UpstreamRecharge | null>(null)
-const ackTarget = ref<BalanceEvent | null>(null)
+const ackTarget = ref<RechargeCheck | null>(null)
 const ackNote = ref('')
 
 const rate = computed(() => summary.value?.recharge_rate || props.provider?.recharge_rate || 1)
-
-const visibleEvents = computed(() =>
-  anomaliesOnly.value ? events.value.filter((e) => e.kind !== 'credit') : events.value
-)
 
 const summaryCards = computed(() => {
   const s = summary.value
@@ -268,9 +263,16 @@ const summaryCards = computed(() => {
     { key: 'openAnomalies', main: String(s?.open_anomalies ?? 0), sub: '', alert: (s?.open_anomalies ?? 0) > 0 },
     { key: 'deduction', main: displayMoney(s?.deduction_total ?? 0), sub: cny(s?.deduction_total ?? 0), alert: (s?.deduction_total ?? 0) > 0 },
     { key: 'shortfall', main: displayMoney(s?.shortfall_total ?? 0), sub: cny(s?.shortfall_total ?? 0), alert: (s?.shortfall_total ?? 0) > 0 },
-    { key: 'unclaimed', main: displayMoney(s?.unclaimed_total ?? 0), sub: cny(s?.unclaimed_total ?? 0), alert: false }
+    { key: 'unrecorded', main: displayMoney(s?.unrecorded_credit ?? 0), sub: cny(s?.unrecorded_credit ?? 0), alert: false }
   ]
 })
+
+// .table td 的全局文字色会盖过 td 上的颜色类，着色放在 span 上
+function changeClass(c: RechargeCheck): string {
+  if (c.status === 'deduction') return 'font-semibold text-red-600 dark:text-red-400'
+  if (c.status === 'unrecorded_credit') return 'text-amber-600 dark:text-amber-400'
+  return 'text-gray-500'
+}
 
 async function load() {
   const p = props.provider
@@ -280,12 +282,34 @@ async function load() {
     const res = await reconcileApi.get(p.id)
     summary.value = res.summary
     recharges.value = res.recharges || []
-    events.value = res.events || []
   } catch (e) {
     app.showError(errorMessage(e))
   } finally {
     loading.value = false
   }
+}
+
+async function loadChecks(rechargeId: number) {
+  const p = props.provider
+  if (!p) return
+  checksLoading.value = true
+  try {
+    checks.value = (await reconcileApi.checks(p.id, rechargeId)).items || []
+  } catch (e) {
+    app.showError(errorMessage(e))
+  } finally {
+    checksLoading.value = false
+  }
+}
+
+function toggleChecks(r: UpstreamRecharge) {
+  if (expandedId.value === r.id) {
+    expandedId.value = null
+    return
+  }
+  expandedId.value = r.id
+  checks.value = []
+  loadChecks(r.id)
 }
 
 function openForm(r: UpstreamRecharge | null) {
@@ -319,7 +343,9 @@ async function submit() {
     if (editingId.value) await reconcileApi.updateRecharge(p.id, editingId.value, payload)
     else await reconcileApi.createRecharge(p.id, payload)
     showForm.value = false
+    expandedId.value = null
     await load()
+    emit('changed')
   } catch (e) {
     formError.value = errorMessage(e)
   } finally {
@@ -333,15 +359,17 @@ async function doDelete() {
   if (!target || !props.provider) return
   try {
     await reconcileApi.removeRecharge(props.provider.id, target.id)
+    if (expandedId.value === target.id) expandedId.value = null
     await load()
+    emit('changed')
   } catch (e) {
     app.showError(errorMessage(e))
   }
 }
 
-function openAck(e: BalanceEvent) {
+function openAck(c: RechargeCheck) {
   ackNote.value = ''
-  ackTarget.value = e
+  ackTarget.value = c
 }
 
 async function doAck() {
@@ -349,40 +377,24 @@ async function doAck() {
   ackTarget.value = null
   if (!target || !props.provider) return
   try {
-    await reconcileApi.ackEvent(props.provider.id, target.id, ackNote.value)
+    await reconcileApi.ackCheck(props.provider.id, target.id, ackNote.value)
     await load()
+    if (expandedId.value) await loadChecks(expandedId.value)
     emit('changed')
   } catch (e) {
     app.showError(errorMessage(e))
   }
 }
 
-async function rescan() {
-  const p = props.provider
-  if (!p) return
-  rescanning.value = true
-  try {
-    const res = await reconcileApi.rescan(p.id)
-    app.showSuccess(t('reconcile.rescanDone', { n: res.added }))
-    await load()
-    emit('changed')
-  } catch (e) {
-    app.showError(errorMessage(e))
-  } finally {
-    rescanning.value = false
-  }
-}
-
-// 换站点或重新打开都要重新拉；有未确认异常时直接落在异动页
+// 换站点或重新打开都要重新拉
 watch(
   () => [props.show, props.provider?.id],
   ([show]) => {
     if (!show) return
     showForm.value = false
+    expandedId.value = null
     summary.value = null
     recharges.value = []
-    events.value = []
-    tab.value = (props.provider?.open_anomalies ?? 0) > 0 ? 'events' : 'recharges'
     load()
   }
 )

@@ -10,113 +10,262 @@ import (
 	"sub2api-account-monitor/internal/repository"
 )
 
-// 对账编排参数。
 const (
-	reconcileSyncWindowPoints = 50               // 每次同步后只看最近 50 个有效点（检测只依赖相邻 4 点）
-	reconcileTimeout          = 30 * time.Second // AfterSync 链路上的总超时
-	reconcileEventFreshness   = 6 * time.Hour    // 只推送 6h 内发生的扣减，首次部署不翻旧账
-	reconcileRechargeAlert    = 7 * 24 * time.Hour
+	reconcileTimeout = 30 * time.Second // AfterSync 链路上的总超时
+	// arrivalSearchMaxAge 到账识别最多回看的充值时长，与快照默认保留期一致；更早的快照已清理。
+	arrivalSearchMaxAge = 90 * 24 * time.Hour
+	// arrivalLookback 识别窗口起点再往前多取的快照，确保台阶的「前一点」在窗口内。
+	arrivalLookback = 3 * time.Hour
+	// rechargeActiveTail 被下一笔充值接替后，旧充值还继续补算的时长：
+	// 覆盖停机期间漏掉的最后几个对账点，之后视为已结束、不再每轮查询。
+	rechargeActiveTail = 48 * time.Hour
+	// anomalyBadgeWindow 到账不足 / 未到账在列表角标上保留的时长（充值没有「确认」操作）。
+	anomalyBadgeWindow = 7 * 24 * time.Hour
 )
 
-// RechargeStatusUnknown 充值早于对账数据覆盖起点，无法核对。
-const RechargeStatusUnknown = "unknown"
+// farFuture 没有下一笔充值时的对账截止时刻。
+var farFuture = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// ReconcileView 一个站点的对账全貌（充值核对 + 余额异动），handler 与告警共用。
-type ReconcileView struct {
-	Provider  *repository.Provider
-	Recharges []repository.UpstreamRecharge
-	Matches   map[int64]RechargeMatch
-	Events    []repository.BalanceEvent
-	Unclaimed map[int64]float64 // 入账事件 ID → 未被任何充值认领的余量
-	Tolerance float64           // 上游单位
-}
-
-// ReconcileService 上游余额对账：从快照检测余额异动、核对充值到账、推送异常。
+// ReconcileService 上游充值对账：到账核对、按间隔比对理论余额、异常每日汇总推送。
 type ReconcileService struct {
-	providers     *repository.ProviderRepo
-	balances      *repository.BalanceRepo
-	repo          *repository.RechargeRepo
-	settings      *SettingsService
-	notifier      *notify.Manager
-	location      *time.Location
-	retentionDays int
-	now           func() time.Time
+	providers *repository.ProviderRepo
+	balances  *repository.BalanceRepo
+	repo      *repository.RechargeRepo
+	settings  *SettingsService
+	notifier  *notify.Manager
+	location  *time.Location
+	now       func() time.Time
 }
 
-// NewReconcileService 创建 ReconcileService。retentionDays 为快照保留天数（回扫窗口）。
+// NewReconcileService 创建 ReconcileService。
 func NewReconcileService(providers *repository.ProviderRepo, balances *repository.BalanceRepo, repo *repository.RechargeRepo,
-	settings *SettingsService, notifier *notify.Manager, location *time.Location, retentionDays int) *ReconcileService {
-	if retentionDays <= 0 {
-		retentionDays = 90
-	}
+	settings *SettingsService, notifier *notify.Manager, location *time.Location) *ReconcileService {
 	if location == nil {
 		location = time.Local
 	}
 	return &ReconcileService{providers: providers, balances: balances, repo: repo, settings: settings,
-		notifier: notifier, location: location, retentionDays: retentionDays, now: time.Now}
+		notifier: notifier, location: location, now: time.Now}
 }
 
-// tolerance 站点对账容差（上游单位）。
-func (s *ReconcileService) tolerance(p *repository.Provider) float64 {
-	return reconcileTolerance(s.settings.Strategy().ReconcileToleranceCNY, p.RechargeRate)
+// reconcileParams 当前设置下的对账参数。
+type reconcileParams struct {
+	enabled  bool
+	tol      float64 // 上游单位
+	interval time.Duration
 }
 
-// HandleSyncOutcome AfterSync 钩子：检测最近的余额异动并推送新的异常。出错只记日志。
+func (s *ReconcileService) params(p *repository.Provider) reconcileParams {
+	st := s.settings.Strategy()
+	return reconcileParams{
+		enabled:  st.ReconcileEnabled,
+		tol:      reconcileTolerance(st.ReconcileToleranceCNY, p.RechargeRate),
+		interval: time.Duration(st.ReconcileIntervalHours) * time.Hour,
+	}
+}
+
+// HandleSyncOutcome AfterSync 钩子：同步成功后对该站点做一轮对账（只落库，不推送）。出错只记日志。
 func (s *ReconcileService) HandleSyncOutcome(o SyncOutcome) {
 	if o.Provider == nil || o.Snapshot == nil || o.Snapshot.Error != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), reconcileTimeout)
 	defer cancel()
-	snaps, err := s.balances.RecentReconcilable(ctx, o.Provider.ID, reconcileSyncWindowPoints)
-	if err != nil {
-		log.Printf("[reconcile] %s 读取余额快照失败: %v", o.Provider.Name, err)
-		return
-	}
-	if _, err := s.detect(ctx, o.Provider, snaps, true); err != nil {
-		log.Printf("[reconcile] %s 余额异动检测失败: %v", o.Provider.Name, err)
-		return
-	}
-	if err := s.alertRecharges(ctx, o.Provider); err != nil {
-		log.Printf("[reconcile] %s 充值到账核对失败: %v", o.Provider.Name, err)
+	if err := s.reconcile(ctx, o.Provider); err != nil {
+		log.Printf("[reconcile] %s 对账失败: %v", o.Provider.Name, err)
 	}
 }
 
-// Rescan 用保留期内全部快照重跑检测（只落库不推送），返回新增异动数。
-func (s *ReconcileService) Rescan(ctx context.Context, providerID int64) (int, error) {
-	p, err := s.providers.GetByID(ctx, providerID)
-	if err != nil {
-		return 0, err
+// reconcile 对一个站点的登记充值做到账识别与按间隔对账，幂等落库。
+func (s *ReconcileService) reconcile(ctx context.Context, p *repository.Provider) error {
+	prm := s.params(p)
+	if !prm.enabled {
+		return nil
 	}
-	snaps, err := s.balances.History(ctx, p.ID, s.retentionDays)
-	if err != nil {
-		return 0, fmt.Errorf("读取余额快照: %w", err)
+	recharges, err := s.repo.ListRecharges(ctx, p.ID)
+	if err != nil || len(recharges) == 0 {
+		return err
 	}
-	return s.detect(ctx, p, snaps, false)
-}
-
-// detect 检测快照序列（升序）中的余额异动并幂等落库；notifyNew 时推送新出现的不明扣减。
-func (s *ReconcileService) detect(ctx context.Context, p *repository.Provider, snaps []*repository.BalanceSnapshot, notifyNew bool) (int, error) {
-	added := 0
-	for _, ev := range detectSteps(pointsFromSnapshots(snaps), s.tolerance(p)) {
-		ev.ProviderID = p.ID
-		id, inserted, err := s.repo.InsertEvent(ctx, ev)
-		if err != nil {
-			return added, fmt.Errorf("写入余额异动: %w", err)
-		}
-		if !inserted {
+	now := s.now()
+	newly, err := s.detectArrivals(ctx, p.ID, recharges, prm.tol, now)
+	if err != nil {
+		return err
+	}
+	for i, r := range recharges {
+		if r.Arrival == nil {
 			continue
 		}
-		added++
-		if notifyNew && ev.Kind == repository.BalanceEventDeduction && s.now().Sub(ev.ToAt) < reconcileEventFreshness {
-			ev.ID = id
-			s.notifyDeduction(ctx, p, ev)
+		end := checkEnd(recharges, i)
+		if !newly[r.ID] && end.Before(now.Add(-rechargeActiveTail)) {
+			continue // 早已被下一笔充值接替
+		}
+		if err := s.checkRecharge(ctx, p.ID, r, end, prm, now); err != nil {
+			return err
 		}
 	}
-	return added, nil
+	return nil
 }
 
-// View 汇总站点对账全貌。
+// detectArrivals 为尚未到账的充值识别到账台阶（每笔单独取 [充值−2h−回看, 截止] 的快照），
+// 回填成功的记入 newly。不限「充值后 48h 内」：升级前登记的、或改过金额 / 时间的旧充值也要能重新识别；
+// 只要快照还在保留期内就能算出来。
+func (s *ReconcileService) detectArrivals(ctx context.Context, providerID int64, recharges []repository.UpstreamRecharge, tol float64, now time.Time) (map[int64]bool, error) {
+	newly := make(map[int64]bool)
+	for i := range recharges {
+		r := &recharges[i]
+		if r.Arrival != nil || now.Sub(r.OccurredAt) > arrivalSearchMaxAge {
+			continue
+		}
+		lo, hi := r.OccurredAt.Add(-rechargeLeadWindow), arrivalUntil(recharges, i)
+		snaps, err := s.balances.ReconcilableBetween(ctx, providerID, lo.Add(-arrivalLookback), hi)
+		if err != nil {
+			return nil, fmt.Errorf("读取余额快照: %w", err)
+		}
+		a := findArrival(pointsFromSnapshots(snaps), *r, tol, hi, claimedArrivals(recharges, i))
+		if a == nil {
+			continue
+		}
+		ok, err := s.repo.SetArrival(ctx, r.ID, r.UpdatedAt, *a)
+		if err != nil {
+			return nil, fmt.Errorf("回填到账结果: %w", err)
+		}
+		if !ok {
+			continue // 识别期间这笔充值被改过：下一轮按新版本重算
+		}
+		r.Arrival = a
+		newly[r.ID] = true
+		// 补登 / 改时间后识别出的台阶落在更早充值的对账区间里：越过台阶的旧对账记录作废
+		if err := s.repo.DeleteChecksAfter(ctx, providerID, r.OccurredAt, a.BeforeAt); err != nil {
+			return nil, fmt.Errorf("清理越界对账记录: %w", err)
+		}
+	}
+	return newly, nil
+}
+
+// checkRecharge 从最近一次对账（或到账起算点）续算到截止点，幂等落库。
+func (s *ReconcileService) checkRecharge(ctx context.Context, providerID int64, r repository.UpstreamRecharge, end time.Time, prm reconcileParams, now time.Time) error {
+	last, err := s.repo.LastCheck(ctx, r.ID)
+	if err != nil {
+		return fmt.Errorf("读取对账记录: %w", err)
+	}
+	if last != nil && !last.CheckpointAt.Add(prm.interval).Before(end) {
+		return nil // 已对到下一笔充值为止
+	}
+	from := r.Arrival.ArrivedAt
+	if last != nil {
+		from = last.SnapshotAt
+	}
+	snaps, err := s.balances.ReconcilableSince(ctx, providerID, from)
+	if err != nil {
+		return fmt.Errorf("读取余额快照: %w", err)
+	}
+	points := pointsFromSnapshots(snaps)
+	state, ok := checkState(r, last, points, prm.interval)
+	if !ok {
+		return nil
+	}
+	checks := runChecks(state, pointsAfter(points, state.Point.At), prm.interval, prm.tol, end, now)
+	if err := s.repo.InsertChecks(ctx, r.ID, r.UpdatedAt, checks); err != nil {
+		return fmt.Errorf("写入对账记录: %w", err)
+	}
+	return nil
+}
+
+// checkState 求一笔充值的续算起点：有对账记录从最近一条续算，否则从到账起算点开始。
+// 取值快照已被保留期清理时，从其后第一条重新起算（差额延续），避免这笔充值从此停止对账。
+func checkState(r repository.UpstreamRecharge, last *repository.RechargeCheck, points []ReconcilePoint, interval time.Duration) (CheckState, bool) {
+	if last == nil {
+		if p, ok := pointByID(points, r.Arrival.AnchorSnapshotID); ok {
+			return CheckState{Point: p, Theoretical: r.Arrival.AnchorBalance, Next: r.Arrival.ArrivedAt.Add(interval)}, true
+		}
+		if len(points) == 0 {
+			return CheckState{}, false
+		}
+		return CheckState{Point: points[0], Theoretical: points[0].Balance, Next: r.Arrival.ArrivedAt.Add(interval)}, true
+	}
+	if p, ok := pointByID(points, last.SnapshotID); ok {
+		return CheckState{Point: p, Theoretical: last.Theoretical, Diff: last.Diff, Next: last.CheckpointAt.Add(interval)}, true
+	}
+	after := pointsAfter(points, last.SnapshotAt)
+	if len(after) == 0 {
+		return CheckState{}, false
+	}
+	p := after[0]
+	return CheckState{Point: p, Theoretical: p.Balance - last.Diff, Diff: last.Diff, Next: last.CheckpointAt.Add(interval)}, true
+}
+
+// arrivalUntil 第 i 笔充值到账识别的截止：充值后 48h，且不越过下一笔充值的时间窗起点
+// （那之后的台阶更可能属于下一笔，避免未到账的前一笔抢走后一笔的到账）。
+// 两笔充值相隔不足 2h 时不收窄，靠 claimedArrivals 按先后分配。
+func arrivalUntil(recharges []repository.UpstreamRecharge, i int) time.Time {
+	r := recharges[i]
+	hi := r.OccurredAt.Add(rechargeArriveWindow)
+	if i+1 < len(recharges) {
+		if nextLo := recharges[i+1].OccurredAt.Add(-rechargeLeadWindow); nextLo.After(r.OccurredAt) && nextLo.Before(hi) {
+			hi = nextLo
+		}
+	}
+	return hi
+}
+
+// claimedArrivals 其他充值已认领的到账台阶（同一台阶不能被两笔认领）。
+func claimedArrivals(recharges []repository.UpstreamRecharge, skip int) []repository.RechargeArrival {
+	var out []repository.RechargeArrival
+	for i, r := range recharges {
+		if i != skip && r.Arrival != nil {
+			out = append(out, *r.Arrival)
+		}
+	}
+	return out
+}
+
+// checkEnd 第 i 笔充值的对账截止：其后第一笔已到账充值的台阶前点；没有则不截止。
+func checkEnd(recharges []repository.UpstreamRecharge, i int) time.Time {
+	for _, next := range recharges[i+1:] {
+		if next.Arrival != nil {
+			return next.Arrival.BeforeAt
+		}
+	}
+	return farFuture
+}
+
+func pointsAfter(points []ReconcilePoint, t time.Time) []ReconcilePoint {
+	for i, p := range points {
+		if p.At.After(t) {
+			return points[i:]
+		}
+	}
+	return nil
+}
+
+func pointByID(points []ReconcilePoint, id int64) (ReconcilePoint, bool) {
+	for _, p := range points {
+		if p.SnapshotID == id {
+			return p, true
+		}
+	}
+	return ReconcilePoint{}, false
+}
+
+// ---- 查询（handler 入口） ----
+
+// RechargeView 一笔充值的对账全貌。
+type RechargeView struct {
+	Recharge  repository.UpstreamRecharge
+	Status    string
+	Shortfall float64
+	Stats     repository.RechargeCheckStats
+}
+
+// ReconcileView 一个站点的对账全貌。
+type ReconcileView struct {
+	Provider      *repository.Provider
+	Recharges     []RechargeView // 按充值时间升序
+	Tolerance     float64        // 上游单位
+	IntervalHours int
+	Enabled       bool
+}
+
+// View 汇总站点对账全貌（对账明细按需另取，见 Checks）。
 func (s *ReconcileService) View(ctx context.Context, providerID int64) (*ReconcileView, error) {
 	p, err := s.providers.GetByID(ctx, providerID)
 	if err != nil {
@@ -126,136 +275,69 @@ func (s *ReconcileService) View(ctx context.Context, providerID int64) (*Reconci
 	if err != nil {
 		return nil, fmt.Errorf("读取充值记录: %w", err)
 	}
-	events, err := s.repo.ListEvents(ctx, providerID, "")
+	stats, err := s.repo.CheckStatsByRecharge(ctx, providerID)
 	if err != nil {
-		return nil, fmt.Errorf("读取余额异动: %w", err)
+		return nil, fmt.Errorf("读取对账汇总: %w", err)
 	}
-	coverage, err := s.coverageStart(ctx, providerID, events)
-	if err != nil {
-		return nil, err
-	}
-
-	var credits []repository.BalanceEvent
-	for _, e := range events {
-		if e.Kind == repository.BalanceEventCredit {
-			credits = append(credits, e)
-		}
-	}
-	tol := s.tolerance(p)
-	matches, unclaimed := allocateRecharges(recharges, credits, tol, s.now())
-	for _, r := range recharges {
-		m := matches[r.ID]
-		// 充值早于数据覆盖起点（监控尚未采集）：缺入账不代表没到账，标为无法核对
-		if m.Status != RechargeStatusOK && (coverage == nil || r.OccurredAt.Before(*coverage)) {
-			m.Status = RechargeStatusUnknown
-			matches[r.ID] = m
-		}
-	}
-	return &ReconcileView{Provider: p, Recharges: recharges, Matches: matches, Events: events,
-		Unclaimed: unclaimed, Tolerance: tol}, nil
-}
-
-// coverageStart 对账数据覆盖起点：最早的成功快照与最早异动二者取早（快照会按保留期清理，异动不会）。
-func (s *ReconcileService) coverageStart(ctx context.Context, providerID int64, events []repository.BalanceEvent) (*time.Time, error) {
-	start, err := s.balances.EarliestAutoSnapshotAt(ctx, providerID)
+	coverage, err := s.balances.EarliestAutoSnapshotAt(ctx, providerID)
 	if err != nil {
 		return nil, fmt.Errorf("读取对账覆盖起点: %w", err)
 	}
-	for _, e := range events {
-		if start == nil || e.FromAt.Before(*start) {
-			t := e.FromAt
-			start = &t
-		}
+	prm := s.params(p)
+	st := s.settings.Strategy()
+	view := &ReconcileView{Provider: p, Tolerance: prm.tol, IntervalHours: st.ReconcileIntervalHours, Enabled: prm.enabled}
+	now := s.now()
+	for _, r := range recharges {
+		status, shortfall := judgeRecharge(r, prm.tol, now, coverage)
+		view.Recharges = append(view.Recharges, RechargeView{Recharge: r, Status: status, Shortfall: shortfall, Stats: stats[r.ID]})
 	}
-	return start, nil
+	return view, nil
 }
 
-// alertRecharges 推送首次判定为「到账不足 / 未到账」的近期充值（按 alerted_at 锁存，只推一次）。
-func (s *ReconcileService) alertRecharges(ctx context.Context, p *repository.Provider) error {
-	view, err := s.View(ctx, p.ID)
+// Checks 一笔充值最近 limit 条对账记录（校验归属）。
+func (s *ReconcileService) Checks(ctx context.Context, providerID, rechargeID int64, limit int) ([]repository.RechargeCheck, error) {
+	if err := s.ownRecharge(ctx, providerID, rechargeID); err != nil {
+		return nil, err
+	}
+	return s.repo.ListChecks(ctx, rechargeID, limit)
+}
+
+// OpenAnomalyCounts 各站点异常数（列表角标）：未确认的不明扣减 + 近 7 天到账不足 / 未到账的充值。
+func (s *ReconcileService) OpenAnomalyCounts(ctx context.Context) (map[int64]int, error) {
+	counts, err := s.repo.OpenDeductionCounts(ctx)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	recharges, err := s.repo.ListAllRecharges(ctx)
+	if err != nil {
+		return nil, err
 	}
 	now := s.now()
-	for _, r := range view.Recharges {
-		m := view.Matches[r.ID]
-		if r.AlertedAt != nil || now.Sub(r.OccurredAt) > reconcileRechargeAlert {
+	tolCNY := s.settings.Strategy().ReconcileToleranceCNY
+	coverage := make(map[int64]*time.Time)
+	for _, r := range recharges {
+		if now.Sub(r.OccurredAt) > anomalyBadgeWindow {
 			continue
 		}
-		if m.Status != RechargeStatusShort && m.Status != RechargeStatusMissing {
-			continue
-		}
-		// 先抢锁存再发：抢失败（并发同步已发 / 充值刚被修改）就不发；写库出错本轮不发，下一轮重试
-		claimed, err := s.repo.ClaimRechargeAlert(ctx, r.ID, r.UpdatedAt)
+		p, err := s.providers.GetByID(ctx, r.ProviderID)
 		if err != nil {
-			return fmt.Errorf("写充值告警锁存: %w", err)
+			continue
 		}
-		if claimed {
-			s.notifyRecharge(p, r, m)
+		cov, seen := coverage[r.ProviderID]
+		if !seen {
+			if cov, err = s.balances.EarliestAutoSnapshotAt(ctx, r.ProviderID); err != nil {
+				return nil, err
+			}
+			coverage[r.ProviderID] = cov
+		}
+		if status, _ := judgeRecharge(r, reconcileTolerance(tolCNY, p.RechargeRate), now, cov); status == RechargeStatusShort || status == RechargeStatusMissing {
+			counts[r.ProviderID]++
 		}
 	}
-	return nil
+	return counts, nil
 }
 
-// notifyDeduction 推送一条不明扣减。
-func (s *ReconcileService) notifyDeduction(ctx context.Context, p *repository.Provider, ev repository.BalanceEvent) {
-	if err := s.repo.MarkEventNotified(ctx, ev.ID); err != nil {
-		log.Printf("[reconcile] 写异动告警锁存失败（本次不发）%s: %v", p.Name, err)
-		return
-	}
-	rate := effectiveRate(p.RechargeRate)
-	spent := ev.ConsumedAfter - ev.ConsumedBefore
-	text := fmt.Sprintf("**%s** 在 %s ~ %s 之间：\n余额 %.4f → %.4f，累计消耗只增加 %.4f。\n"+
-		"有 **%.4f（≈¥%.2f）** 未出现在上游使用记录中，疑似被额外扣款。",
-		p.Name, s.fmtTime(ev.FromAt), s.fmtTime(ev.ToAt), ev.BalanceBefore, ev.BalanceAfter, spent,
-		ev.Amount, ev.Amount*rate)
-	s.send(p, notify.Message{Title: "上游余额不明扣减", Text: text, Level: notify.LevelDanger,
-		Links: providerLinks(p, s.settings.Strategy().ConsoleURL)})
-	log.Printf("[reconcile] 不明扣减: %s %.4f (%s ~ %s)", p.Name, ev.Amount, ev.FromAt, ev.ToAt)
-}
-
-// notifyRecharge 推送一笔到账异常的充值。
-func (s *ReconcileService) notifyRecharge(p *repository.Provider, r repository.UpstreamRecharge, m RechargeMatch) {
-	rate := effectiveRate(p.RechargeRate)
-	title := "上游充值到账不足"
-	detail := fmt.Sprintf("实际到账 %.4f，差 **%.4f（≈¥%.2f）**。", m.Credited, m.Shortfall, m.Shortfall*rate)
-	if m.Status == RechargeStatusMissing {
-		title = "上游充值未到账"
-		detail = fmt.Sprintf("已超过 %d 小时仍未检测到入账。", int(rechargeArriveWindow.Hours()))
-	}
-	text := fmt.Sprintf("**%s** %s 充值 ¥%.2f，应到账 %.4f。\n%s",
-		p.Name, s.fmtTime(r.OccurredAt), r.PaidCNY, r.CreditedExpected, detail)
-	s.send(p, notify.Message{Title: title, Text: text, Level: notify.LevelDanger,
-		Links: providerLinks(p, s.settings.Strategy().ConsoleURL)})
-	log.Printf("[reconcile] %s: %s 充值 #%d 应到 %.4f 实到 %.4f", title, p.Name, r.ID, r.CreditedExpected, m.Credited)
-}
-
-// send 异步定向发送：站点渠道优先，否则跟随全局余额告警渠道。
-func (s *ReconcileService) send(p *repository.Provider, msg notify.Message) {
-	channels := resolveChannels(p.NotifyChannels, s.settings.Strategy().BalanceNotifyChannels)
-	if len(channels) == 0 || s.notifier == nil {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		s.notifier.SendTo(ctx, channels, msg)
-	}()
-}
-
-func (s *ReconcileService) fmtTime(t time.Time) string {
-	return t.In(s.location).Format("01-02 15:04")
-}
-
-// effectiveRate 充值倍率兜底（≤0 视为 1）。
-func effectiveRate(rate float64) float64 {
-	if rate <= 0 {
-		return 1
-	}
-	return rate
-}
-
-// ---- 充值登记与异动确认（handler 入口；入参格式已在边界校验） ----
+// ---- 充值登记与对账确认（入参格式已在 handler 边界校验） ----
 
 // CreateRecharge 登记一笔充值。
 func (s *ReconcileService) CreateRecharge(ctx context.Context, providerID int64, p repository.RechargeParams) (*repository.UpstreamRecharge, error) {
@@ -265,7 +347,7 @@ func (s *ReconcileService) CreateRecharge(ctx context.Context, providerID int64,
 	return s.repo.CreateRecharge(ctx, providerID, p)
 }
 
-// UpdateRecharge 修改一笔充值（校验归属，防止跨站点改账）。
+// UpdateRecharge 修改一笔充值（校验归属；到账结果与对账记录清空重算）。
 func (s *ReconcileService) UpdateRecharge(ctx context.Context, providerID, id int64, p repository.RechargeParams) (*repository.UpstreamRecharge, error) {
 	if err := s.ownRecharge(ctx, providerID, id); err != nil {
 		return nil, err
@@ -281,21 +363,16 @@ func (s *ReconcileService) DeleteRecharge(ctx context.Context, providerID, id in
 	return s.repo.DeleteRecharge(ctx, id)
 }
 
-// AckEvent 确认一条余额异动。
-func (s *ReconcileService) AckEvent(ctx context.Context, providerID, id int64, note string) error {
-	ev, err := s.repo.GetEvent(ctx, id)
+// AckCheck 确认一条对账记录。
+func (s *ReconcileService) AckCheck(ctx context.Context, providerID, id int64, note string) error {
+	c, err := s.repo.GetCheck(ctx, id)
 	if err != nil {
 		return err
 	}
-	if ev.ProviderID != providerID {
+	if c.ProviderID != providerID {
 		return repository.ErrNotFound
 	}
-	return s.repo.AckEvent(ctx, id, note)
-}
-
-// OpenAnomalyCounts 各站点未确认异常数（列表角标）。
-func (s *ReconcileService) OpenAnomalyCounts(ctx context.Context) (map[int64]int, error) {
-	return s.repo.OpenAnomalyCounts(ctx)
+	return s.repo.AckCheck(ctx, id, note)
 }
 
 func (s *ReconcileService) ownRecharge(ctx context.Context, providerID, id int64) error {

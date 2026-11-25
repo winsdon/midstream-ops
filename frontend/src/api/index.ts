@@ -11,6 +11,7 @@ import type {
   OperatingCost,
   OperatingCostCategory,
   ReconcileResult,
+  RechargeCheck,
   LoginResult,
   NotifyChannels,
   NotifyChannelsPayload,
@@ -257,21 +258,23 @@ export interface RechargePayload {
   note?: string
 }
 
-/** 上游充值记账 + 余额对账（余额 + 累计消耗守恒检测） */
+/** 上游充值记账 + 对账（只对登记的充值：到账核对 + 按间隔比对理论余额） */
 export const reconcileApi = {
   get: (providerId: number) =>
     unwrap<ReconcileResult>(http.get<ApiResponse<ReconcileResult>>(`/providers/${providerId}/reconcile`)),
-  /** 用保留期内全部快照重跑检测（只落库不推送） */
-  rescan: (providerId: number) =>
-    unwrap<{ added: number }>(http.post<ApiResponse<{ added: number }>>(`/providers/${providerId}/reconcile/rescan`)),
   createRecharge: (providerId: number, payload: RechargePayload) =>
     unwrap<{ id: number }>(http.post<ApiResponse<{ id: number }>>(`/providers/${providerId}/recharges`, payload)),
   updateRecharge: (providerId: number, id: number, payload: RechargePayload) =>
     unwrap<{ id: number }>(http.put<ApiResponse<{ id: number }>>(`/providers/${providerId}/recharges/${id}`, payload)),
   removeRecharge: (providerId: number, id: number) =>
     unwrap<null>(http.delete<ApiResponse<null>>(`/providers/${providerId}/recharges/${id}`)),
-  ackEvent: (providerId: number, id: number, note: string) =>
-    unwrap<null>(http.post<ApiResponse<null>>(`/providers/${providerId}/balance-events/${id}/ack`, { note }))
+  /** 一笔充值最近 50 条对账记录（展开明细时按需取） */
+  checks: (providerId: number, rechargeId: number) =>
+    unwrap<{ items: RechargeCheck[] }>(
+      http.get<ApiResponse<{ items: RechargeCheck[] }>>(`/providers/${providerId}/recharges/${rechargeId}/checks`)
+    ),
+  ackCheck: (providerId: number, id: number, note: string) =>
+    unwrap<null>(http.post<ApiResponse<null>>(`/providers/${providerId}/recharge-checks/${id}/ack`, { note }))
 }
 
 /** 全量刷新结果：total 不含被跳过的站点 */

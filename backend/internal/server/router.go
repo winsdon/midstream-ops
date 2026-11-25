@@ -213,14 +213,14 @@ func NewRouter(cfg *config.Config, authSvc *service.AuthService, h *Handlers) *g
 				auth.POST("/providers/:id/costs/sync", h.Provider.SyncCost)
 			}
 
-			// 上游充值记账 + 余额对账（余额+累计消耗守恒检测）
+			// 上游充值记账 + 对账（只对登记的充值：到账核对 + 按间隔对账）
 			if h.Reconcile != nil {
 				auth.GET("/providers/:id/reconcile", h.Reconcile.Get)
-				auth.POST("/providers/:id/reconcile/rescan", h.Reconcile.Rescan)
 				auth.POST("/providers/:id/recharges", h.Reconcile.CreateRecharge)
 				auth.PUT("/providers/:id/recharges/:rid", h.Reconcile.UpdateRecharge)
 				auth.DELETE("/providers/:id/recharges/:rid", h.Reconcile.DeleteRecharge)
-				auth.POST("/providers/:id/balance-events/:eid/ack", h.Reconcile.AckEvent)
+				auth.GET("/providers/:id/recharges/:rid/checks", h.Reconcile.Checks)
+				auth.POST("/providers/:id/recharge-checks/:cid/ack", h.Reconcile.AckCheck)
 			}
 
 			// 自营站运营成本（买号/订阅/服务器等手工记账）

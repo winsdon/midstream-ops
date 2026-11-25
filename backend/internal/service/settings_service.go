@@ -71,9 +71,13 @@ type StrategySettings struct {
 	// UserBalanceTemplate 支持 {customerName} {userId} {balance} {threshold}；空则用默认模板
 	UserBalanceTemplate string `json:"user_balance_template"`
 
-	// ReconcileToleranceCNY 上游余额对账容差（CNY）：余额+累计消耗的变化在容差内视为正常，
-	// 超出才记为入账/不明扣减；到账核对也按此容差判足额。
+	// 上游充值对账（只对登记过的充值）：到账核对 + 按间隔比对理论余额，异常每天汇总推送。
+	// ReconcileEnabled 总开关；关闭后不再对账、不推送（已有记录照常可查）。
+	ReconcileEnabled bool `json:"reconcile_enabled"`
+	// ReconcileToleranceCNY 容差（CNY）：差额的本期变化、到账与应到之差在容差内视为正常。
 	ReconcileToleranceCNY float64 `json:"reconcile_tolerance_cny"`
+	// ReconcileIntervalHours 对账间隔（小时，1～24）。
+	ReconcileIntervalHours int `json:"reconcile_interval_hours"`
 
 	// ConsoleURL 监控后台的访问地址（如 https://monitor.example.com），用于通知卡片里
 	// 「在监控后台查看」按钮；空 = 不出该按钮。
@@ -112,6 +116,12 @@ func (s *StrategySettings) normalize() {
 	case s.ReconcileToleranceCNY < minReconcileToleranceCNY:
 		s.ReconcileToleranceCNY = minReconcileToleranceCNY
 	}
+	switch {
+	case s.ReconcileIntervalHours <= 0:
+		s.ReconcileIntervalHours = defaultReconcileIntervalHours // 未设置（旧配置无此字段）
+	case s.ReconcileIntervalHours > maxReconcileIntervalHours:
+		s.ReconcileIntervalHours = maxReconcileIntervalHours
+	}
 	s.ConsoleURL = normalizeConsoleURL(s.ConsoleURL)
 }
 
@@ -125,10 +135,13 @@ func normalizeConsoleURL(raw string) string {
 	return strings.TrimRight(u.String(), "/")
 }
 
-// 对账容差默认 ¥1、下限 ¥0.01：低于读数抖动（读余额与读累计消耗相隔数秒）会误报。
+// 对账默认：容差 ¥5、间隔 3 小时。容差依据线上高消耗站点（每 10 分钟 150～250）的实测：
+// 读余额与读消耗相隔数秒带来的残余误差约 2，¥1 会频繁误报。
 const (
-	defaultReconcileToleranceCNY = 1.0
-	minReconcileToleranceCNY     = 0.01
+	defaultReconcileToleranceCNY  = 5.0
+	minReconcileToleranceCNY      = 0.01
+	defaultReconcileIntervalHours = 3
+	maxReconcileIntervalHours     = 24
 )
 
 // defaultBalanceRemindHours 余额持续偏低的默认提醒间隔：一天一次。
@@ -148,7 +161,9 @@ func defaultStrategy() StrategySettings {
 		CreditNotifyChannels:        []string{},
 		DefaultUserBalanceThreshold: 10,
 		UserBalanceNotifyChannels:   []string{},
+		ReconcileEnabled:            true,
 		ReconcileToleranceCNY:       defaultReconcileToleranceCNY,
+		ReconcileIntervalHours:      defaultReconcileIntervalHours,
 	}
 }
 

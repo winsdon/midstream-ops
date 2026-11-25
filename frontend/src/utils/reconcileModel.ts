@@ -1,29 +1,31 @@
 // 上游充值记账 / 余额对账的展示规则（纯函数，见 reconcileModel.spec.ts）。
 
-import type { BalanceEventKind, RechargeStatus } from '@/types'
+import type { RechargeCheckStatus, RechargeStatus } from '@/types'
 
 type Variant = 'primary' | 'success' | 'warning' | 'danger' | 'gray' | 'purple'
 
 const STATUS_VARIANT: Record<RechargeStatus, Variant> = {
   ok: 'success',
+  over: 'purple',
   pending: 'primary',
   short: 'danger',
   missing: 'danger',
   unknown: 'gray'
 }
 
-const KIND_VARIANT: Record<BalanceEventKind, Variant> = {
-  credit: 'success',
+const CHECK_VARIANT: Record<RechargeCheckStatus, Variant> = {
+  ok: 'success',
   deduction: 'danger',
-  stats_reset: 'warning'
+  unrecorded_credit: 'warning',
+  gap: 'gray'
 }
 
 export function rechargeStatusVariant(status: string): Variant {
   return STATUS_VARIANT[status as RechargeStatus] ?? 'gray'
 }
 
-export function eventKindVariant(kind: string): Variant {
-  return KIND_VARIANT[kind as BalanceEventKind] ?? 'gray'
+export function checkStatusVariant(status: string): Variant {
+  return CHECK_VARIANT[status as RechargeCheckStatus] ?? 'gray'
 }
 
 /**

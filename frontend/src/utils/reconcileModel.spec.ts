@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  eventKindVariant,
+  checkStatusVariant,
   expectedFromPaid,
   localInputToRFC3339,
   isoToLocalInput,
@@ -13,14 +13,16 @@ describe('reconcileModel', () => {
     expect(rechargeStatusVariant('short')).toBe('danger')
     expect(rechargeStatusVariant('missing')).toBe('danger')
     expect(rechargeStatusVariant('ok')).toBe('success')
+    expect(rechargeStatusVariant('over')).toBe('purple')
     expect(rechargeStatusVariant('unknown')).toBe('gray')
     expect(rechargeStatusVariant('bogus')).toBe('gray')
   })
 
-  it('不明扣减标红，统计回退标黄', () => {
-    expect(eventKindVariant('deduction')).toBe('danger')
-    expect(eventKindVariant('stats_reset')).toBe('warning')
-    expect(eventKindVariant('credit')).toBe('success')
+  it('对账：不明扣减标红，未登记入账标黄，数据中断标灰', () => {
+    expect(checkStatusVariant('deduction')).toBe('danger')
+    expect(checkStatusVariant('unrecorded_credit')).toBe('warning')
+    expect(checkStatusVariant('gap')).toBe('gray')
+    expect(checkStatusVariant('ok')).toBe('success')
   })
 
   it('按充值倍率推算应到账：1 元充 10U → 倍率 0.1', () => {

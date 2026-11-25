@@ -35,6 +35,13 @@ type Scheduler struct {
 	detectSvc *ModelDetectService
 	// rollupSvc 收入日结。未注入时不结算，统计整段实时查。
 	rollupSvc *UsageRollupService
+	// reconcileSvc 上游充值对账日报。未注入时不推送日报。
+	reconcileSvc *ReconcileService
+}
+
+// SetReconcileService 注入上游充值对账服务，注册每天 09:00 的对账日报。
+func (s *Scheduler) SetReconcileService(svc *ReconcileService) {
+	s.reconcileSvc = svc
 }
 
 // usageRollupSpec 日结时刻：站点时区 01:10。当天数据还在变不落汇总，
@@ -129,6 +136,14 @@ func (s *Scheduler) Start() error {
 		go s.settleUsage()
 	}
 
+	if s.reconcileSvc != nil {
+		// 日报按站点时区 09:00 走，与日结一样用 CRON_TZ 前缀。只读写 monitor 库，不依赖上游 PG。
+		spec := "CRON_TZ=" + s.cfg.Location.String() + " " + reconcileDigestSpec
+		if _, err := s.cron.AddFunc(spec, s.reconcileDigest); err != nil {
+			return err
+		}
+	}
+
 	if s.creditSvc != nil {
 		if _, err := s.cron.AddFunc("@every 5m", func() {
 			s.withPG("credit-balance", func(ctx context.Context) { s.creditSvc.WatchUserBalances(ctx) })
@@ -150,6 +165,15 @@ func (s *Scheduler) settleUsage() {
 			log.Printf("[usage-rollup] 结算中断，下次续结: %v", err)
 		}
 	})
+}
+
+// reconcileDigest 推送对账日报；失败只记日志（锁存未写的异常下次日报照常汇总）。
+func (s *Scheduler) reconcileDigest() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	if _, err := s.reconcileSvc.DailyDigest(ctx); err != nil {
+		log.Printf("[reconcile] 对账日报失败: %v", err)
+	}
 }
 
 // withPG 任务包装：PG 不可用时跳过。

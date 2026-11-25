@@ -2,31 +2,37 @@ package service
 
 import (
 	"encoding/json"
+	"math"
 	"sort"
 	"time"
 
 	"sub2api-account-monitor/internal/repository"
 )
 
-// 上游余额对账的纯逻辑（无 IO，表驱动测试见 reconcile_test.go）。
+// 上游充值对账的纯逻辑（无 IO，表驱动测试见 reconcile_test.go）。
 //
-// 口径：I = 余额 + 上游累计消耗。消费与失败退款不改变 I，只有入账让 I 上涨；
-// I 下降即「使用记录之外的扣款」。两个数取自同一次同步，读取时刻相差数秒，
-// 会带来单点抖动——用 3 点中位数滤波消除（见 detectSteps）。
+// 只对登记过的充值对账：
+//  1. 到账核对：在充值时刻附近找「余额 + 期间消耗」的上涨台阶，得到实际到账与起算余额；
+//  2. 按间隔对账：理论余额 = 起算余额 − 之后的上游消耗，与实际余额比，看差额的「本期变化」。
+//
+// 消耗不直接用上游的 total_actual_cost：上游会清理旧使用日志，total 只是留存日志的合计，
+// 会回退（实测闲置账号每 6 小时降一截）。改为逐段自算（见 spendBetween）。
 
-// 充值到账判定的时间窗。
 const (
-	rechargeLeadWindow   = 2 * time.Hour  // 登记时间可能晚于实际充值：入账早于登记 2h 内也认
-	rechargeArriveWindow = 48 * time.Hour // 超过 48h 仍无入账 → 未到账
-	rechargeShortGrace   = 2 * time.Hour  // 部分到账后再等 2h（可能分笔到账），之后才判不足
+	rechargeLeadWindow   = 2 * time.Hour    // 登记时间可能晚于实际充值：到账早于登记 2h 内也认
+	rechargeArriveWindow = 48 * time.Hour   // 超过 48h 仍未识别到到账 → 未到账
+	arrivalMinRatio      = 0.1              // 到账台阶至少为应到额度的 10%，避免把读数抖动当到账
+	checkReadingWindow   = 30 * time.Minute // 对账点后 30 分钟内的读数取中位数，吸收单点抖动
 )
 
 // 充值到账状态。
 const (
 	RechargeStatusOK      = "ok"      // 足额
-	RechargeStatusPending = "pending" // 待到账
+	RechargeStatusOver    = "over"    // 多到账（提示）
 	RechargeStatusShort   = "short"   // 到账不足
-	RechargeStatusMissing = "missing" // 未到账
+	RechargeStatusPending = "pending" // 待到账
+	RechargeStatusMissing = "missing" // 48h 未到账
+	RechargeStatusUnknown = "unknown" // 早于监控数据，无法核对
 )
 
 // ReconcilePoint 一个可对账的快照点（上游计价单位）。
@@ -34,11 +40,9 @@ type ReconcilePoint struct {
 	SnapshotID int64
 	At         time.Time
 	Balance    float64
-	Consumed   float64
+	Consumed   float64  // 上游 total_actual_cost（可能因清理日志回退）
+	Today      *float64 // 上游 today_actual_cost（上游日界归零）
 }
-
-// Implied 隐含累计入账 I = 余额 + 累计消耗。
-func (p ReconcilePoint) Implied() float64 { return p.Balance + p.Consumed }
 
 // pointsFromSnapshots 从快照中筛出可对账的点（保持输入顺序，调用方传升序）。
 // 跳过：采集失败、手动记账、缺余额、缺累计消耗（sub2api 仪表盘失败时 metrics 为空）。
@@ -57,151 +61,211 @@ func pointsFromSnapshots(snaps []*repository.BalanceSnapshot) []ReconcilePoint {
 			At:         s.CreatedAt,
 			Balance:    *s.Balance,
 			Consumed:   *m.TotalActualCost,
+			Today:      m.TodayActualCost,
 		})
 	}
 	return out
 }
 
-// medianRep 返回三点中 I 居中的那个点（中位数滤波的代表点）。
-func medianRep(a, b, c ReconcilePoint) ReconcilePoint {
-	pts := []ReconcilePoint{a, b, c}
-	sort.SliceStable(pts, func(i, j int) bool { return pts[i].Implied() < pts[j].Implied() })
-	return pts[1]
+// purgeSlack 同一上游日内 Δtotal 比 Δtoday 少超过该值，视为上游清理了旧日志（改用 Δtoday）。
+// 线上 walk 实测两者逐点差在 ±5.6 以内，取 6 留余量。
+const purgeSlack = 6.0
+
+// spendBetween 相邻两点之间的上游消耗；ok=false 表示无法可信地算出（数据中断）。
+//
+// 优先用 Δtotal：线上实测 3 小时窗口内，用 total 算出的「余额 + 消耗」残差标准差约 1.5，
+// 用 today 约 4.8 且有 −30 的离群值；而对两者取 max 会逐点累积正偏差（每 3 小时约 +5～+13），
+// 把正常时段误判成「未登记入账」。
+//
+//   - today 未回落（同一上游日）：Δtotal ≥ 0 且不比 Δtoday 少 purgeSlack 以上时用 Δtotal；
+//     否则说明上游清理了旧日志（total 回退或偏小），改用 Δtoday。
+//   - today 回落（上游跨日）：Δtotal ≥ today_after 才自洽，用 Δtotal；否则 total 也被清理过，算不出。
+//   - 缺 today：Δtotal ≥ 0 时用它（new-api 的 used_quota 是真计数器）。
+func spendBetween(a, b ReconcilePoint) (float64, bool) {
+	dTotal := b.Consumed - a.Consumed
+	if a.Today == nil || b.Today == nil {
+		return dTotal, dTotal >= 0
+	}
+	if *b.Today >= *a.Today {
+		dToday := *b.Today - *a.Today
+		if dTotal >= 0 && dToday-dTotal <= purgeSlack {
+			return dTotal, true
+		}
+		return dToday, true
+	}
+	if dTotal >= *b.Today {
+		return dTotal, true
+	}
+	return 0, false
 }
 
-// detectSteps 在 I 序列上检测超过容差 tol 的台阶，返回异动（ProviderID 由调用方填）。
-//
-// 先做 3 点中位数滤波：单点抖动（读余额与读消耗的时间差）被抹掉，真实台阶保留；
-// 且滤波后各台阶之和 ≈ 首尾净变化，不会因「抖动判定」漏掉真实的钱。
-// 第 k 个滤波值需要 k+1 点，因此最新一步要等下一次同步才评估（延迟一个同步周期）。
-//
-// 幂等键取原始第 k 点的快照 ID：同一批点重复评估得到同样的事件。
-func detectSteps(points []ReconcilePoint, tol float64) []repository.BalanceEvent {
-	if len(points) < 4 {
-		return nil
-	}
-	reps := make([]ReconcilePoint, len(points)) // reps[k] 仅对 1..n-2 有效
-	for k := 1; k < len(points)-1; k++ {
-		reps[k] = medianRep(points[k-1], points[k], points[k+1])
-	}
-	var out []repository.BalanceEvent
-	for k := 2; k < len(points)-1; k++ {
-		before, after := reps[k-1], reps[k]
-		delta := after.Implied() - before.Implied()
-		var kind string
-		switch {
-		case delta > tol:
-			kind = repository.BalanceEventCredit
-		case delta < -tol && after.Consumed < before.Consumed-tol:
-			kind = repository.BalanceEventStatsReset
-		case delta < -tol:
-			kind = repository.BalanceEventDeduction
-		default:
+// findArrival 在 [充值时刻−2h, hi] 内找第一个到账台阶：Δ余额 + 期间消耗 > max(容差, 应到 10%)。
+// hi 由调用方给出（充值后 48h，且不越过下一笔充值的时间窗）；claimed 为其他充值已认领的台阶，跳过。
+func findArrival(points []ReconcilePoint, r repository.UpstreamRecharge, tol float64, hi time.Time, claimed []repository.RechargeArrival) *repository.RechargeArrival {
+	lo := r.OccurredAt.Add(-rechargeLeadWindow)
+	threshold := math.Max(tol, r.CreditedExpected*arrivalMinRatio)
+	for i := 1; i < len(points); i++ {
+		a, b := points[i-1], points[i]
+		if b.At.Before(lo) || b.At.After(hi) || isClaimed(claimed, a, b) {
 			continue
 		}
-		amount := delta
-		if amount < 0 {
-			amount = -amount
+		spend, ok := spendBetween(a, b)
+		if !ok {
+			continue
 		}
-		// 金额与类型取滤波值（抗抖动）；时间窗与前后读数取原始相邻两点——台阶就发生在这两次采集之间，
-		// 比代表点跨出的窗口更窄，也更好对照上游后台。
-		from, to := points[k-1], points[k]
-		out = append(out, repository.BalanceEvent{
-			Kind:           kind,
-			Amount:         amount,
-			BalanceBefore:  from.Balance,
-			BalanceAfter:   to.Balance,
-			ConsumedBefore: from.Consumed,
-			ConsumedAfter:  to.Consumed,
-			FromAt:         from.At,
-			ToAt:           to.At,
-			ToSnapshotID:   to.SnapshotID,
-		})
+		if credited := b.Balance - a.Balance + spend; credited > threshold {
+			return &repository.RechargeArrival{
+				BeforeAt: a.At, BalanceBefore: a.Balance, CreditedActual: credited,
+				ArrivedAt: b.At, AnchorBalance: b.Balance, AnchorSnapshotID: b.SnapshotID,
+			}
+		}
+	}
+	return nil
+}
+
+// isClaimed 台阶 a→b 是否已被其他充值认领。
+func isClaimed(claimed []repository.RechargeArrival, a, b ReconcilePoint) bool {
+	for _, c := range claimed {
+		if c.AnchorSnapshotID == b.SnapshotID || (c.BeforeAt.Equal(a.At) && c.ArrivedAt.Equal(b.At)) {
+			return true
+		}
+	}
+	return false
+}
+
+// judgeRecharge 到账结论。coverage 为监控最早的成功快照时刻（nil = 没有数据）。
+func judgeRecharge(r repository.UpstreamRecharge, tol float64, now time.Time, coverage *time.Time) (status string, shortfall float64) {
+	if a := r.Arrival; a != nil {
+		diff := a.CreditedActual - r.CreditedExpected
+		switch {
+		case diff < -tol:
+			return RechargeStatusShort, -diff
+		case diff > tol:
+			return RechargeStatusOver, 0
+		default:
+			return RechargeStatusOK, 0
+		}
+	}
+	switch {
+	case coverage == nil || coverage.After(r.OccurredAt):
+		return RechargeStatusUnknown, 0
+	case now.Sub(r.OccurredAt) < rechargeArriveWindow:
+		return RechargeStatusPending, 0
+	default:
+		return RechargeStatusMissing, r.CreditedExpected
+	}
+}
+
+// CheckState 对账续算的起点：上一次取值的快照、当时的理论余额与差额、下一个对账点。
+type CheckState struct {
+	Point       ReconcilePoint
+	Theoretical float64
+	Diff        float64
+	Next        time.Time
+}
+
+// runChecks 从 state 起按间隔生成对账记录，直到对账点超过 end（下一笔充值的台阶前点）或尚未可评估。
+//
+// points 为 state.Point 之后的点（升序，不含 state.Point）。对账点 cp 只在 cp+30min ≤ now 后评估，
+// 取 [cp, cp+30min] 内的读数（没有则取本期内第一条）按差额取下中位数。
+func runChecks(state CheckState, points []ReconcilePoint, interval time.Duration, tol float64, end, now time.Time) []repository.RechargeCheck {
+	if interval <= 0 {
+		return nil
+	}
+	seq := append([]ReconcilePoint{state.Point}, points...)
+	prefix := make([]float64, len(seq)) // 自 seq[0] 起的累计消耗（中断段计 0）
+	gaps := make([]int, len(seq))       // 自 seq[0] 起的中断次数
+	for i := 1; i < len(seq); i++ {
+		spend, ok := spendBetween(seq[i-1], seq[i])
+		prefix[i], gaps[i] = prefix[i-1], gaps[i-1]
+		if ok {
+			prefix[i] += spend
+		} else {
+			gaps[i]++
+		}
+	}
+
+	var out []repository.RechargeCheck
+	k, curTheo, curDiff := 0, state.Theoretical, state.Diff
+	for cp := state.Next; cp.Before(end) && !cp.Add(checkReadingWindow).After(now); cp = cp.Add(interval) {
+		readings := readingsFor(seq, k, cp, interval, end)
+		if len(readings) == 0 {
+			continue // 本期没有数据：跳过，下一期与上一次取值比较
+		}
+		var clean []int
+		for _, j := range readings {
+			if gaps[j] == gaps[k] {
+				clean = append(clean, j)
+			}
+		}
+		c := repository.RechargeCheck{CheckpointAt: cp}
+		var j int
+		if len(clean) == 0 {
+			// 数据中断：从本点重新起算，差额保持不变（不判异常）
+			j = readings[0]
+			c.Theoretical = seq[j].Balance - curDiff
+			c.Diff = curDiff
+			c.Status = repository.CheckStatusGap
+		} else {
+			diffOf := func(j int) float64 { return seq[j].Balance - (curTheo - (prefix[j] - prefix[k])) }
+			sort.SliceStable(clean, func(a, b int) bool { return diffOf(clean[a]) < diffOf(clean[b]) })
+			j = clean[(len(clean)-1)/2]
+			c.Theoretical = curTheo - (prefix[j] - prefix[k])
+			c.Diff = diffOf(j)
+			c.PeriodChange = c.Diff - curDiff
+			switch {
+			case c.PeriodChange < -tol:
+				c.Status = repository.CheckStatusDeduction
+			case c.PeriodChange > tol:
+				c.Status = repository.CheckStatusUnrecordedCredit
+			default:
+				c.Status = repository.CheckStatusOK
+			}
+		}
+		c.SnapshotID, c.SnapshotAt = seq[j].SnapshotID, seq[j].At
+		c.Actual = seq[j].Balance
+		c.PeriodSpend = prefix[j] - prefix[k]
+		out = append(out, c)
+		k, curTheo, curDiff = j, c.Theoretical, c.Diff
 	}
 	return out
 }
 
-// RechargeMatch 一笔充值的到账核对结果（上游计价单位）。
-type RechargeMatch struct {
-	Credited  float64 // 实际认领到的入账
-	Shortfall float64 // 应到 − 实到（≤0 记 0）
-	Status    string
-}
-
-// allocateRecharges 把入账事件分配给登记的充值，返回每笔充值的结论与各入账事件未被认领的余量。
-//
-// 充值按时间先后，从时间窗 [充值时刻−2h, 充值时刻+48h] 内的入账池里按时间顺序累计取额，
-// 因此合并到账（两笔充值一次入账）与分笔到账（一笔充值多次入账）都能对上。
-// recharges 与 credits 无需预排序。
-func allocateRecharges(recharges []repository.UpstreamRecharge, credits []repository.BalanceEvent, tol float64, now time.Time) (map[int64]RechargeMatch, map[int64]float64) {
-	rs := append([]repository.UpstreamRecharge(nil), recharges...)
-	sort.SliceStable(rs, func(i, j int) bool { return rs[i].OccurredAt.Before(rs[j].OccurredAt) })
-	cs := append([]repository.BalanceEvent(nil), credits...)
-	sort.SliceStable(cs, func(i, j int) bool { return cs[i].ToAt.Before(cs[j].ToAt) })
-
-	remaining := make(map[int64]float64, len(cs))
-	for _, c := range cs {
-		remaining[c.ID] = c.Amount
-	}
-
-	matches := make(map[int64]RechargeMatch, len(rs))
-	for _, r := range rs {
-		lo := r.OccurredAt.Add(-rechargeLeadWindow)
-		hi := r.OccurredAt.Add(rechargeArriveWindow)
-		need := r.CreditedExpected
-		credited := 0.0
-		for _, c := range cs {
-			if need <= tol {
-				break
-			}
-			// 入账发生在 (FromAt, ToAt] 之间：与时间窗有交集即可认领
-			if c.ToAt.Before(lo) || c.FromAt.After(hi) || remaining[c.ID] <= 0 {
-				continue
-			}
-			take := remaining[c.ID]
-			if take > need {
-				take = need
-			}
-			remaining[c.ID] -= take
-			need -= take
-			credited += take
+// readingsFor 对账点 cp 的读数下标：[cp, cp+30min] 内的点；没有则取本期（cp 起一个间隔内）第一条。
+// 只取 k 之后、end 之前的点。
+func readingsFor(seq []ReconcilePoint, k int, cp time.Time, interval time.Duration, end time.Time) []int {
+	var in []int
+	first := -1
+	for j := k + 1; j < len(seq); j++ {
+		at := seq[j].At
+		if at.Before(cp) {
+			continue
 		}
-		matches[r.ID] = judgeRecharge(r, credited, tol, now)
-	}
-
-	unclaimed := make(map[int64]float64)
-	for id, left := range remaining {
-		if left > tol {
-			unclaimed[id] = left
+		if !at.Before(end) || !at.Before(cp.Add(interval)) {
+			break
+		}
+		if first < 0 {
+			first = j
+		}
+		if !at.After(cp.Add(checkReadingWindow)) {
+			in = append(in, j)
 		}
 	}
-	return matches, unclaimed
-}
-
-// judgeRecharge 根据实到额与经过的时间给出到账结论。
-func judgeRecharge(r repository.UpstreamRecharge, credited, tol float64, now time.Time) RechargeMatch {
-	shortfall := r.CreditedExpected - credited
-	if shortfall < 0 {
-		shortfall = 0
+	if len(in) == 0 && first >= 0 {
+		return []int{first}
 	}
-	m := RechargeMatch{Credited: credited, Shortfall: shortfall}
-	elapsed := now.Sub(r.OccurredAt)
-	switch {
-	case shortfall <= tol:
-		m.Status = RechargeStatusOK
-	case elapsed < rechargeShortGrace:
-		m.Status = RechargeStatusPending
-	case credited > tol:
-		m.Status = RechargeStatusShort
-	case elapsed < rechargeArriveWindow:
-		m.Status = RechargeStatusPending
-	default:
-		m.Status = RechargeStatusMissing
-	}
-	return m
+	return in
 }
 
 // reconcileTolerance 把人民币容差折成上游计价单位（rate = 1 上游单位折多少 CNY）。
 func reconcileTolerance(tolCNY, rechargeRate float64) float64 {
 	return tolCNY / effectiveRate(rechargeRate)
+}
+
+// effectiveRate 充值倍率兜底（≤0 视为 1）。
+func effectiveRate(rate float64) float64 {
+	if rate <= 0 {
+		return 1
+	}
+	return rate
 }

@@ -65,14 +65,14 @@ export interface Provider {
   today_cost?: number | null
   total_cost?: number | null
   today_reqs?: number | null
-  /** 余额对账未确认异常数（不明扣减 / 统计回退） */
+  /** 充值对账异常数（未确认的不明扣减 + 近 7 天到账不足 / 未到账） */
   open_anomalies?: number
 }
 
-/** 充值到账状态：足额 / 待到账 / 到账不足 / 未到账 / 早于监控数据无法核对 */
-export type RechargeStatus = 'ok' | 'pending' | 'short' | 'missing' | 'unknown'
+/** 充值到账状态：足额 / 多到账 / 到账不足 / 待到账 / 48h 未到账 / 早于监控数据无法核对 */
+export type RechargeStatus = 'ok' | 'over' | 'short' | 'pending' | 'missing' | 'unknown'
 
-/** 上游充值登记 + 到账核对（额度为上游计价单位，paid_cny 为人民币） */
+/** 上游充值登记 + 到账核对 + 对账汇总（额度为上游计价单位，paid_cny 为人民币） */
 export interface UpstreamRecharge {
   id: number
   paid_cny: number
@@ -83,52 +83,59 @@ export interface UpstreamRecharge {
   note: string
   operator: string
   created_at: string
-  credited: number
-  shortfall: number
   status: RechargeStatus
-  alerted: boolean
+  shortfall: number
   /** 付款 ÷ 应到账 = 1 上游单位实付多少元 */
   actual_rate: number
   rate_mismatch: boolean
+  /** 到账核对；未识别到到账时为 null */
+  balance_before: number | null
+  credited_actual: number | null
+  /** 起算余额 = 充值前余额 + 实到 − 期间消耗 */
+  anchor_balance: number | null
+  arrived_at: string | null
+  check_count: number
+  open_deductions: number
+  deduction_total: number
+  unrecorded_credit: number
 }
 
-/** 余额异动：credit 入账 / deduction 不明扣减 / stats_reset 上游累计消耗回退 */
-export type BalanceEventKind = 'credit' | 'deduction' | 'stats_reset'
+/** 对账状态：正常 / 不明扣减 / 未登记入账 / 数据中断（重新起算） */
+export type RechargeCheckStatus = 'ok' | 'deduction' | 'unrecorded_credit' | 'gap'
 
-export interface BalanceEvent {
+/** 一次按间隔的对账：理论余额 = 起算余额 − 之后的上游消耗 */
+export interface RechargeCheck {
   id: number
-  kind: BalanceEventKind
-  amount: number
-  balance_before: number
-  balance_after: number
-  consumed_before: number
-  consumed_after: number
-  from_at: string
-  to_at: string
-  status: 'open' | 'acked'
+  checkpoint_at: string
+  snapshot_at: string
+  theoretical: number
+  actual: number
+  period_spend: number
+  /** 实际 − 理论（自起算点累计） */
+  diff: number
+  /** 本次差额 − 上次差额 */
+  period_change: number
+  status: RechargeCheckStatus
+  acked: boolean
   note: string
   notified: boolean
-  /** 入账事件中未被任何登记充值认领的余量（> 0 = 未登记入账） */
-  unclaimed: number
 }
 
 export interface ReconcileSummary {
+  enabled: boolean
   recharge_rate: number
   /** 对账容差（上游单位） */
   tolerance: number
+  interval_hours: number
   open_anomalies: number
   deduction_total: number
   shortfall_total: number
-  unclaimed_total: number
-  paid_total_cny: number
-  expected_total: number
-  credited_total: number
+  unrecorded_credit: number
 }
 
 export interface ReconcileResult {
   summary: ReconcileSummary
   recharges: UpstreamRecharge[]
-  events: BalanceEvent[]
 }
 
 // ProviderSyncState 供应商采集健康（collector_state）。
@@ -216,8 +223,10 @@ export interface StrategySettings {
   user_balance_template: string
   /** 余额跌破后仍偏低的提醒间隔（小时）；0 = 只在跌破时发一次 */
   balance_remind_hours: number
-  /** 上游余额对账容差（CNY）；余额+累计消耗的变化超出才记为入账/不明扣减 */
+  /** 上游充值对账：总开关 / 容差（CNY）/ 对账间隔（小时，1～24） */
+  reconcile_enabled: boolean
   reconcile_tolerance_cny: number
+  reconcile_interval_hours: number
   /** 监控后台访问地址，通知卡片里「在监控后台查看」按钮用；空 = 不出按钮 */
   console_url: string
 }

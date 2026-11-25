@@ -20,9 +20,10 @@ const (
 	rechargeNoteMaxLen     = 500
 	rechargeFutureTolerant = time.Hour // 允许充值时间略晚于当前（客户端时钟偏差）
 	rateMismatchRatio      = 0.01      // 实际汇率与站点充值倍率偏差超过 1% 时提示
+	checksPageLimit        = 50        // 展开对账明细时返回最近 50 条
 )
 
-// ReconcileHandler 上游充值记账与余额对账处理器。
+// ReconcileHandler 上游充值记账与对账处理器。
 type ReconcileHandler struct {
 	svc *service.ReconcileService
 	cfg *config.Config
@@ -33,7 +34,7 @@ func NewReconcileHandler(svc *service.ReconcileService, cfg *config.Config) *Rec
 	return &ReconcileHandler{svc: svc, cfg: cfg}
 }
 
-// rechargeDTO 充值记录 + 到账核对结果（金额为上游计价单位，paid_cny 为人民币）。
+// rechargeDTO 充值记录 + 到账核对 + 对账汇总（额度为上游计价单位，paid_cny 为人民币）。
 type rechargeDTO struct {
 	ID               int64   `json:"id"`
 	PaidCNY          float64 `json:"paid_cny"`
@@ -41,46 +42,55 @@ type rechargeDTO struct {
 	OccurredAt       string  `json:"occurred_at"`
 	// OccurredAtISO 带时区的 RFC3339：前端编辑回填用。occurred_at 是站点时区的展示串，
 	// 浏览器时区与站点不同时按本地时间解析会让时间每存一次偏移一次。
-	OccurredAtISO string  `json:"occurred_at_iso"`
-	Note          string  `json:"note"`
-	Operator      string  `json:"operator"`
-	CreatedAt     string  `json:"created_at"`
-	Credited      float64 `json:"credited"`
-	Shortfall     float64 `json:"shortfall"`
-	Status        string  `json:"status"` // ok | pending | short | missing | unknown
-	Alerted       bool    `json:"alerted"`
-	ActualRate    float64 `json:"actual_rate"`   // 付款 ÷ 应到账 = 1 上游单位实付多少元
-	RateMismatch  bool    `json:"rate_mismatch"` // 与站点充值倍率不一致
+	OccurredAtISO string `json:"occurred_at_iso"`
+	Note          string `json:"note"`
+	Operator      string `json:"operator"`
+	CreatedAt     string `json:"created_at"`
+
+	Status       string  `json:"status"` // ok | over | short | pending | missing | unknown
+	Shortfall    float64 `json:"shortfall"`
+	ActualRate   float64 `json:"actual_rate"`   // 付款 ÷ 应到账 = 1 上游单位实付多少元
+	RateMismatch bool    `json:"rate_mismatch"` // 与站点充值倍率不一致
+
+	// 到账核对（未识别到到账时为 null）
+	BalanceBefore  *float64 `json:"balance_before"`
+	CreditedActual *float64 `json:"credited_actual"`
+	AnchorBalance  *float64 `json:"anchor_balance"` // 起算余额 = 充值前余额 + 实到 − 期间消耗
+	ArrivedAt      *string  `json:"arrived_at"`
+
+	// 对账汇总
+	CheckCount       int     `json:"check_count"`
+	OpenDeductions   int     `json:"open_deductions"`
+	DeductionTotal   float64 `json:"deduction_total"`
+	UnrecordedCredit float64 `json:"unrecorded_credit"`
 }
 
-// balanceEventDTO 余额异动。
-type balanceEventDTO struct {
-	ID             int64   `json:"id"`
-	Kind           string  `json:"kind"`
-	Amount         float64 `json:"amount"`
-	BalanceBefore  float64 `json:"balance_before"`
-	BalanceAfter   float64 `json:"balance_after"`
-	ConsumedBefore float64 `json:"consumed_before"`
-	ConsumedAfter  float64 `json:"consumed_after"`
-	FromAt         string  `json:"from_at"`
-	ToAt           string  `json:"to_at"`
-	Status         string  `json:"status"`
-	Note           string  `json:"note"`
-	Notified       bool    `json:"notified"`
-	Unclaimed      float64 `json:"unclaimed"` // 入账事件：未被任何登记充值认领的余量（> 0 = 未登记入账）
+// checkDTO 一次对账。
+type checkDTO struct {
+	ID           int64   `json:"id"`
+	CheckpointAt string  `json:"checkpoint_at"`
+	SnapshotAt   string  `json:"snapshot_at"`
+	Theoretical  float64 `json:"theoretical"`
+	Actual       float64 `json:"actual"`
+	PeriodSpend  float64 `json:"period_spend"`
+	Diff         float64 `json:"diff"`
+	PeriodChange float64 `json:"period_change"`
+	Status       string  `json:"status"` // ok | deduction | unrecorded_credit | gap
+	Acked        bool    `json:"acked"`
+	Note         string  `json:"note"`
+	Notified     bool    `json:"notified"`
 }
 
 // reconcileSummaryDTO 弹窗顶部汇总。
 type reconcileSummaryDTO struct {
-	RechargeRate   float64 `json:"recharge_rate"`
-	Tolerance      float64 `json:"tolerance"` // 上游单位
-	OpenAnomalies  int     `json:"open_anomalies"`
-	DeductionTotal float64 `json:"deduction_total"` // 不明扣减累计（上游单位）
-	ShortfallTotal float64 `json:"shortfall_total"` // 到账不足 / 未到账差额累计（上游单位）
-	UnclaimedTotal float64 `json:"unclaimed_total"` // 未登记入账累计（上游单位）
-	PaidTotalCNY   float64 `json:"paid_total_cny"`  // 登记充值实付累计
-	ExpectedTotal  float64 `json:"expected_total"`  // 登记充值应到累计
-	CreditedTotal  float64 `json:"credited_total"`  // 登记充值实到累计
+	Enabled          bool    `json:"enabled"`
+	RechargeRate     float64 `json:"recharge_rate"`
+	Tolerance        float64 `json:"tolerance"` // 上游单位
+	IntervalHours    int     `json:"interval_hours"`
+	OpenAnomalies    int     `json:"open_anomalies"`    // 未确认的不明扣减 + 到账不足 / 未到账
+	DeductionTotal   float64 `json:"deduction_total"`   // 不明扣减累计（上游单位）
+	ShortfallTotal   float64 `json:"shortfall_total"`   // 到账差额累计（上游单位）
+	UnrecordedCredit float64 `json:"unrecorded_credit"` // 未登记入账累计（上游单位）
 }
 
 // respondReconcileErr 统一错误映射。
@@ -92,7 +102,7 @@ func respondReconcileErr(c *gin.Context, err error) {
 	response.InternalError(c, err.Error())
 }
 
-// Get GET /providers/:id/reconcile 对账全貌。
+// Get GET /providers/:id/reconcile 充值列表 + 到账核对 + 对账汇总（明细按需另取）。
 func (h *ReconcileHandler) Get(c *gin.Context) {
 	id, ok := parseID(c)
 	if !ok {
@@ -107,53 +117,67 @@ func (h *ReconcileHandler) Get(c *gin.Context) {
 	if rate <= 0 {
 		rate = 1
 	}
-	sum := reconcileSummaryDTO{RechargeRate: rate, Tolerance: view.Tolerance}
+	sum := reconcileSummaryDTO{Enabled: view.Enabled, RechargeRate: rate, Tolerance: view.Tolerance, IntervalHours: view.IntervalHours}
 
-	recharges := make([]rechargeDTO, 0, len(view.Recharges))
-	// 倒序展示（最新在上）；匹配已在 service 层按时间顺序完成
-	for i := len(view.Recharges) - 1; i >= 0; i-- {
-		r := view.Recharges[i]
-		m := view.Matches[r.ID]
-		d := rechargeDTO{
-			ID: r.ID, PaidCNY: r.PaidCNY, CreditedExpected: r.CreditedExpected,
-			OccurredAt: h.fmt(r.OccurredAt), OccurredAtISO: r.OccurredAt.UTC().Format(time.RFC3339), Note: r.Note, Operator: r.Operator, CreatedAt: h.fmt(r.CreatedAt),
-			Credited: m.Credited, Shortfall: m.Shortfall, Status: m.Status, Alerted: r.AlertedAt != nil,
-		}
-		if r.CreditedExpected > 0 {
-			d.ActualRate = r.PaidCNY / r.CreditedExpected
-			d.RateMismatch = math.Abs(d.ActualRate-rate)/rate > rateMismatchRatio
-		}
-		sum.PaidTotalCNY += r.PaidCNY
-		sum.ExpectedTotal += r.CreditedExpected
-		sum.CreditedTotal += m.Credited
-		if m.Status == service.RechargeStatusShort || m.Status == service.RechargeStatusMissing {
-			sum.ShortfallTotal += m.Shortfall
-		}
-		recharges = append(recharges, d)
-	}
-
-	events := make([]balanceEventDTO, 0, len(view.Events))
-	for _, e := range view.Events {
-		d := balanceEventDTO{
-			ID: e.ID, Kind: e.Kind, Amount: e.Amount,
-			BalanceBefore: e.BalanceBefore, BalanceAfter: e.BalanceAfter,
-			ConsumedBefore: e.ConsumedBefore, ConsumedAfter: e.ConsumedAfter,
-			FromAt: h.fmt(e.FromAt), ToAt: h.fmt(e.ToAt), Status: e.Status, Note: e.Note,
-			Notified: e.NotifiedAt != nil, Unclaimed: view.Unclaimed[e.ID],
-		}
-		switch e.Kind {
-		case repository.BalanceEventDeduction:
-			sum.DeductionTotal += e.Amount
-		case repository.BalanceEventCredit:
-			sum.UnclaimedTotal += d.Unclaimed
-		}
-		if e.Kind != repository.BalanceEventCredit && e.Status == repository.BalanceEventOpen {
+	out := make([]rechargeDTO, 0, len(view.Recharges))
+	for i := len(view.Recharges) - 1; i >= 0; i-- { // 倒序展示（最新在上）
+		rv := view.Recharges[i]
+		d := h.toRechargeDTO(rv, rate)
+		sum.OpenAnomalies += rv.Stats.OpenDeductions
+		sum.DeductionTotal += rv.Stats.DeductionTotal
+		sum.UnrecordedCredit += rv.Stats.UnrecordedCredit
+		if rv.Status == service.RechargeStatusShort || rv.Status == service.RechargeStatusMissing {
 			sum.OpenAnomalies++
+			sum.ShortfallTotal += rv.Shortfall
 		}
-		events = append(events, d)
+		out = append(out, d)
 	}
+	response.Success(c, gin.H{"summary": sum, "recharges": out})
+}
 
-	response.Success(c, gin.H{"summary": sum, "recharges": recharges, "events": events})
+func (h *ReconcileHandler) toRechargeDTO(rv service.RechargeView, rate float64) rechargeDTO {
+	r := rv.Recharge
+	d := rechargeDTO{
+		ID: r.ID, PaidCNY: r.PaidCNY, CreditedExpected: r.CreditedExpected,
+		OccurredAt: h.fmt(r.OccurredAt), OccurredAtISO: r.OccurredAt.UTC().Format(time.RFC3339),
+		Note: r.Note, Operator: r.Operator, CreatedAt: h.fmt(r.CreatedAt),
+		Status: rv.Status, Shortfall: rv.Shortfall,
+		CheckCount: rv.Stats.Total, OpenDeductions: rv.Stats.OpenDeductions,
+		DeductionTotal: rv.Stats.DeductionTotal, UnrecordedCredit: rv.Stats.UnrecordedCredit,
+	}
+	if r.CreditedExpected > 0 {
+		d.ActualRate = r.PaidCNY / r.CreditedExpected
+		d.RateMismatch = math.Abs(d.ActualRate-rate)/rate > rateMismatchRatio
+	}
+	if a := r.Arrival; a != nil {
+		before, credited, anchor := a.BalanceBefore, a.CreditedActual, a.AnchorBalance
+		arrived := h.fmt(a.ArrivedAt)
+		d.BalanceBefore, d.CreditedActual, d.AnchorBalance, d.ArrivedAt = &before, &credited, &anchor, &arrived
+	}
+	return d
+}
+
+// Checks GET /providers/:id/recharges/:rid/checks 一笔充值最近 50 条对账记录。
+func (h *ReconcileHandler) Checks(c *gin.Context) {
+	id, rid, ok := parseIDs(c, "rid")
+	if !ok {
+		return
+	}
+	checks, err := h.svc.Checks(c.Request.Context(), id, rid, checksPageLimit)
+	if err != nil {
+		respondReconcileErr(c, err)
+		return
+	}
+	out := make([]checkDTO, 0, len(checks))
+	for _, ck := range checks {
+		out = append(out, checkDTO{
+			ID: ck.ID, CheckpointAt: h.fmt(ck.CheckpointAt), SnapshotAt: h.fmt(ck.SnapshotAt),
+			Theoretical: ck.Theoretical, Actual: ck.Actual, PeriodSpend: ck.PeriodSpend,
+			Diff: ck.Diff, PeriodChange: ck.PeriodChange, Status: ck.Status,
+			Acked: ck.Acked, Note: ck.Note, Notified: ck.NotifiedAt != nil,
+		})
+	}
+	response.Success(c, gin.H{"items": out})
 }
 
 // rechargeRequest 登记 / 修改充值入参。
@@ -224,7 +248,7 @@ func (h *ReconcileHandler) CreateRecharge(c *gin.Context) {
 	response.Success(c, gin.H{"id": r.ID})
 }
 
-// UpdateRecharge PUT /providers/:id/recharges/:rid
+// UpdateRecharge PUT /providers/:id/recharges/:rid（到账结果与对账记录清空重算）
 func (h *ReconcileHandler) UpdateRecharge(c *gin.Context) {
 	id, rid, ok := parseIDs(c, "rid")
 	if !ok {
@@ -254,9 +278,9 @@ func (h *ReconcileHandler) DeleteRecharge(c *gin.Context) {
 	response.Success(c, nil)
 }
 
-// AckEvent POST /providers/:id/balance-events/:eid/ack {note}
-func (h *ReconcileHandler) AckEvent(c *gin.Context) {
-	id, eid, ok := parseIDs(c, "eid")
+// AckCheck POST /providers/:id/recharge-checks/:cid/ack {note}
+func (h *ReconcileHandler) AckCheck(c *gin.Context) {
+	id, cid, ok := parseIDs(c, "cid")
 	if !ok {
 		return
 	}
@@ -269,25 +293,11 @@ func (h *ReconcileHandler) AckEvent(c *gin.Context) {
 		response.BadRequest(c, "备注过长（最多 500 字）")
 		return
 	}
-	if err := h.svc.AckEvent(c.Request.Context(), id, eid, note); err != nil {
+	if err := h.svc.AckCheck(c.Request.Context(), id, cid, note); err != nil {
 		respondReconcileErr(c, err)
 		return
 	}
 	response.Success(c, nil)
-}
-
-// Rescan POST /providers/:id/reconcile/rescan 用保留期内全部快照重跑检测（不推送）。
-func (h *ReconcileHandler) Rescan(c *gin.Context) {
-	id, ok := parseID(c)
-	if !ok {
-		return
-	}
-	added, err := h.svc.Rescan(c.Request.Context(), id)
-	if err != nil {
-		respondReconcileErr(c, err)
-		return
-	}
-	response.Success(c, gin.H{"added": added})
 }
 
 func (h *ReconcileHandler) loc() *time.Location {

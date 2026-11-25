@@ -119,9 +119,9 @@ func main() {
 	creditSvc := service.NewCreditService(creditRepo, alertSvc)
 	creditSvc.SetUserBalanceSource(pg, settingsSvc)
 
-	// 上游余额对账：余额+累计消耗守恒检测、充值到账核对
+	// 上游充值对账：只对登记的充值做到账核对与按间隔对账，异常每天 09:00 汇总推送
 	reconcileSvc := service.NewReconcileService(providerRepo, balanceRepo, repository.NewRechargeRepo(store),
-		settingsSvc, notifier, cfg.Location, cfg.Balance.RetentionDays)
+		settingsSvc, notifier, cfg.Location)
 
 	// AfterSync 钩子：余额预警 + 余额对账（采集服务不感知通知渠道，全部在装配层挂接）
 	syncSvc.AfterSync = func(o service.SyncOutcome) {
@@ -254,6 +254,7 @@ func main() {
 	scheduler.SetCreditService(creditSvc)
 	scheduler.SetModelDetectService(detectSvc)
 	scheduler.SetUsageRollupService(service.NewUsageRollupService(pg, usageDailyRepo, cfg))
+	scheduler.SetReconcileService(reconcileSvc)
 
 	// 装配处理器
 	providerHandler := handler.NewProviderHandler(providerSvc, balanceSvc, costSvc, syncSvc, syncScheduler, rateRepo, cfg, pg, statsSvc)

@@ -88,7 +88,7 @@ type providerDTO struct {
 	TotalCost *float64 `json:"total_cost"` // 历史累计实扣（≈历史充值参照）
 	TodayReqs *int64   `json:"today_reqs"`
 
-	// OpenAnomalies 余额对账未确认异常数（不明扣减 / 统计回退）
+	// OpenAnomalies 充值对账异常数（未确认的不明扣减 + 近 7 天到账不足 / 未到账）
 	OpenAnomalies int `json:"open_anomalies"`
 
 	// 采集健康（collector_state；无记录时为 nil）
