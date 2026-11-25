@@ -80,7 +80,7 @@
           @settings="openSiteSettings" @edit="openEdit"
           @delete="onDelete" @groups="openGroups" @link="openLinks"
           @accounts="openAccounts" @costs="openCosts"
-          @opcost="openOpCosts"
+          @opcost="openOpCosts" @reconcile="openReconcile"
         />
       </div>
     </div>
@@ -195,6 +195,16 @@
                   >
                     <Icon name="dollar" size="sm" />
                     <span class="text-xs">{{ t('stats.cost') }}</span>
+                  </button>
+                  <button
+                    v-if="p.balance_type === 'sub2api'"
+                    @click="openReconcile(p)"
+                    :title="t('reconcile.title')"
+                    class="relative flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
+                  >
+                    <Icon name="shield" size="sm" />
+                    <span class="text-xs">{{ t('reconcile.short') }}</span>
+                    <span v-if="(p.open_anomalies ?? 0) > 0" class="absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-red-500"></span>
                   </button>
                   <!-- 运营成本仅自营站可录：非自营站的成本已由上游实扣完整表达 -->
                   <button
@@ -539,6 +549,14 @@
       @saved="load"
     />
 
+    <!-- 充值对账弹窗：充值登记 + 余额异动（确认异常后刷新列表角标） -->
+    <RechargeLedgerDialog
+      :show="showReconcile"
+      :provider="reconcileProvider"
+      @close="showReconcile = false"
+      @changed="load"
+    />
+
     <!-- 运营成本弹窗（仅自营站入口可见）：买号/订阅/服务器等站外支出 -->
     <OperatingCostDialog
       :show="showOpCosts"
@@ -859,6 +877,7 @@ import ProviderToolbar from '@/components/ProviderToolbar.vue'
 import ProviderLinkDialog from '@/components/provider/ProviderLinkDialog.vue'
 import ProviderGroupsDialog from '@/components/provider/ProviderGroupsDialog.vue'
 import OperatingCostDialog from '@/components/provider/OperatingCostDialog.vue'
+import RechargeLedgerDialog from '@/components/provider/RechargeLedgerDialog.vue'
 import Select from '@/components/common/Select.vue'
 import {
   searchProviders, filterProviders, sortProviders, providerStatus, providerAlert, isLowBalance,
@@ -1440,6 +1459,15 @@ const opCostProvider = ref<Provider | null>(null)
 function openOpCosts(p: Provider) {
   opCostProvider.value = p
   showOpCosts.value = true
+}
+
+// 充值对账弹窗：取数与表单状态都在 RechargeLedgerDialog 内部
+const showReconcile = ref(false)
+const reconcileProvider = ref<Provider | null>(null)
+
+function openReconcile(p: Provider) {
+  reconcileProvider.value = p
+  showReconcile.value = true
 }
 
 function openSiteSettings(p: Provider) {

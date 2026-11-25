@@ -132,6 +132,29 @@
         </div>
       </div>
 
+      <!-- 上游余额对账容差（对账检测始终开启，推送渠道同余额预警） -->
+      <div class="card p-5">
+        <div class="flex items-start gap-3">
+          <div class="mt-0.5 flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl bg-red-50 text-red-600 dark:bg-red-900/30 dark:text-red-300">
+            <Icon name="shield" size="md" />
+          </div>
+          <div class="flex-1">
+            <p class="font-medium text-gray-900 dark:text-white">{{ t('settings.reconcileTitle') }}</p>
+            <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">{{ t('settings.reconcileDesc') }}</p>
+            <div class="mt-3 flex items-center gap-2">
+              <label class="text-sm text-gray-600 dark:text-dark-300">{{ t('settings.reconcileTolerance') }}</label>
+              <span class="text-sm text-gray-500">¥</span>
+              <input
+                v-model.number="strategy.reconcile_tolerance_cny"
+                type="number" min="0.01" step="0.01"
+                class="input !w-28 !py-1.5 text-sm"
+              />
+            </div>
+            <p class="mt-1 text-xs text-gray-400">{{ t('settings.reconcileToleranceHint') }}</p>
+          </div>
+        </div>
+      </div>
+
       <!-- 倍率变更预警 -->
       <div class="card p-5">
         <div class="flex items-center justify-between gap-4">
@@ -498,6 +521,7 @@ const strategy = ref<StrategySettings>({
   user_balance_notify_channels: [],
   user_balance_template: '',
   balance_remind_hours: 24,
+  reconcile_tolerance_cny: 1,
   console_url: ''
 })
 
@@ -613,6 +637,7 @@ async function load(): Promise<void> {
       user_balance_notify_channels: st.strategy.user_balance_notify_channels || [],
       default_user_balance_threshold: st.strategy.default_user_balance_threshold || 10,
       balance_remind_hours: st.strategy.balance_remind_hours ?? 24,
+      reconcile_tolerance_cny: st.strategy.reconcile_tolerance_cny || 1,
       console_url: st.strategy.console_url || ''
     }
     defaultBalanceTemplate.value = st.default_balance_template

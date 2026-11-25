@@ -29,7 +29,16 @@ type ProviderHandler struct {
 	cfg        *config.Config
 	pg         *repository.PG
 	statsSvc   *service.StatsService // 成本明细的收益列，口径同统计页
+	reconcile  anomalyCounter        // 可选：对账未确认异常数（列表角标）
 }
+
+// anomalyCounter 列表角标只需要这一个方法。
+type anomalyCounter interface {
+	OpenAnomalyCounts(ctx context.Context) (map[int64]int, error)
+}
+
+// SetAnomalyCounter 注入对账异常计数（未注入时角标恒为 0）。
+func (h *ProviderHandler) SetAnomalyCounter(c anomalyCounter) { h.reconcile = c }
 
 // NewProviderHandler 创建 ProviderHandler。
 func NewProviderHandler(svc *service.ProviderService, balanceSvc *service.BalanceService,
@@ -78,6 +87,9 @@ type providerDTO struct {
 	TodayCost *float64 `json:"today_cost"` // 今日实扣
 	TotalCost *float64 `json:"total_cost"` // 历史累计实扣（≈历史充值参照）
 	TodayReqs *int64   `json:"today_reqs"`
+
+	// OpenAnomalies 余额对账未确认异常数（不明扣减 / 统计回退）
+	OpenAnomalies int `json:"open_anomalies"`
 
 	// 采集健康（collector_state；无记录时为 nil）
 	SyncState *syncStateDTO `json:"sync_state,omitempty"`
@@ -189,10 +201,15 @@ func (h *ProviderHandler) List(c *gin.Context) {
 	}
 	// 批量取最新快照，解析出今日消费/历史累计（次要数据，失败不影响列表）
 	snaps, _ := h.balanceSvc.LatestSnapshots(c.Request.Context())
+	var anomalies map[int64]int
+	if h.reconcile != nil {
+		anomalies, _ = h.reconcile.OpenAnomalyCounts(c.Request.Context())
+	}
 
 	out := make([]providerDTO, 0, len(providers))
 	for _, p := range providers {
 		d := toDTO(p, countMap[p.ID], h.cfg.Location)
+		d.OpenAnomalies = anomalies[p.ID]
 		if st, ok := states[p.ID]; ok {
 			d.SyncState = toSyncStateDTO(st, h.cfg.Location)
 		}

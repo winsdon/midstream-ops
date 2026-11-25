@@ -10,6 +10,7 @@ import type {
   LocalGroupOption,
   OperatingCost,
   OperatingCostCategory,
+  ReconcileResult,
   LoginResult,
   NotifyChannels,
   NotifyChannelsPayload,
@@ -246,6 +247,31 @@ export const operatingCostApi = {
     ),
   remove: (id: number) =>
     unwrap<{ deleted: number }>(http.delete<ApiResponse<{ deleted: number }>>(`/operating-costs/${id}`))
+}
+
+export interface RechargePayload {
+  paid_cny: number
+  credited_expected: number
+  /** RFC3339（带时区偏移） */
+  occurred_at: string
+  note?: string
+}
+
+/** 上游充值记账 + 余额对账（余额 + 累计消耗守恒检测） */
+export const reconcileApi = {
+  get: (providerId: number) =>
+    unwrap<ReconcileResult>(http.get<ApiResponse<ReconcileResult>>(`/providers/${providerId}/reconcile`)),
+  /** 用保留期内全部快照重跑检测（只落库不推送） */
+  rescan: (providerId: number) =>
+    unwrap<{ added: number }>(http.post<ApiResponse<{ added: number }>>(`/providers/${providerId}/reconcile/rescan`)),
+  createRecharge: (providerId: number, payload: RechargePayload) =>
+    unwrap<{ id: number }>(http.post<ApiResponse<{ id: number }>>(`/providers/${providerId}/recharges`, payload)),
+  updateRecharge: (providerId: number, id: number, payload: RechargePayload) =>
+    unwrap<{ id: number }>(http.put<ApiResponse<{ id: number }>>(`/providers/${providerId}/recharges/${id}`, payload)),
+  removeRecharge: (providerId: number, id: number) =>
+    unwrap<null>(http.delete<ApiResponse<null>>(`/providers/${providerId}/recharges/${id}`)),
+  ackEvent: (providerId: number, id: number, note: string) =>
+    unwrap<null>(http.post<ApiResponse<null>>(`/providers/${providerId}/balance-events/${id}/ack`, { note }))
 }
 
 /** 全量刷新结果：total 不含被跳过的站点 */

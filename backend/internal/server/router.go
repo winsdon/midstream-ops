@@ -21,6 +21,7 @@ type Handlers struct {
 	Dashboard    *handler.DashboardHandler
 	Provider     *handler.ProviderHandler
 	OpCost       *handler.OperatingCostHandler
+	Reconcile    *handler.ReconcileHandler
 	Stats        *handler.StatsHandler
 	Rate         *handler.RateHandler
 	Stability    *handler.StabilityHandler
@@ -210,6 +211,16 @@ func NewRouter(cfg *config.Config, authSvc *service.AuthService, h *Handlers) *g
 				auth.GET("/providers/:id/balance/history", h.Provider.BalanceHistory)
 				auth.GET("/providers/:id/costs", h.Provider.KeyCosts)
 				auth.POST("/providers/:id/costs/sync", h.Provider.SyncCost)
+			}
+
+			// 上游充值记账 + 余额对账（余额+累计消耗守恒检测）
+			if h.Reconcile != nil {
+				auth.GET("/providers/:id/reconcile", h.Reconcile.Get)
+				auth.POST("/providers/:id/reconcile/rescan", h.Reconcile.Rescan)
+				auth.POST("/providers/:id/recharges", h.Reconcile.CreateRecharge)
+				auth.PUT("/providers/:id/recharges/:rid", h.Reconcile.UpdateRecharge)
+				auth.DELETE("/providers/:id/recharges/:rid", h.Reconcile.DeleteRecharge)
+				auth.POST("/providers/:id/balance-events/:eid/ack", h.Reconcile.AckEvent)
 			}
 
 			// 自营站运营成本（买号/订阅/服务器等手工记账）

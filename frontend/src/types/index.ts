@@ -65,6 +65,70 @@ export interface Provider {
   today_cost?: number | null
   total_cost?: number | null
   today_reqs?: number | null
+  /** 余额对账未确认异常数（不明扣减 / 统计回退） */
+  open_anomalies?: number
+}
+
+/** 充值到账状态：足额 / 待到账 / 到账不足 / 未到账 / 早于监控数据无法核对 */
+export type RechargeStatus = 'ok' | 'pending' | 'short' | 'missing' | 'unknown'
+
+/** 上游充值登记 + 到账核对（额度为上游计价单位，paid_cny 为人民币） */
+export interface UpstreamRecharge {
+  id: number
+  paid_cny: number
+  credited_expected: number
+  occurred_at: string
+  /** RFC3339（带时区），编辑回填用 */
+  occurred_at_iso: string
+  note: string
+  operator: string
+  created_at: string
+  credited: number
+  shortfall: number
+  status: RechargeStatus
+  alerted: boolean
+  /** 付款 ÷ 应到账 = 1 上游单位实付多少元 */
+  actual_rate: number
+  rate_mismatch: boolean
+}
+
+/** 余额异动：credit 入账 / deduction 不明扣减 / stats_reset 上游累计消耗回退 */
+export type BalanceEventKind = 'credit' | 'deduction' | 'stats_reset'
+
+export interface BalanceEvent {
+  id: number
+  kind: BalanceEventKind
+  amount: number
+  balance_before: number
+  balance_after: number
+  consumed_before: number
+  consumed_after: number
+  from_at: string
+  to_at: string
+  status: 'open' | 'acked'
+  note: string
+  notified: boolean
+  /** 入账事件中未被任何登记充值认领的余量（> 0 = 未登记入账） */
+  unclaimed: number
+}
+
+export interface ReconcileSummary {
+  recharge_rate: number
+  /** 对账容差（上游单位） */
+  tolerance: number
+  open_anomalies: number
+  deduction_total: number
+  shortfall_total: number
+  unclaimed_total: number
+  paid_total_cny: number
+  expected_total: number
+  credited_total: number
+}
+
+export interface ReconcileResult {
+  summary: ReconcileSummary
+  recharges: UpstreamRecharge[]
+  events: BalanceEvent[]
 }
 
 // ProviderSyncState 供应商采集健康（collector_state）。
@@ -152,6 +216,8 @@ export interface StrategySettings {
   user_balance_template: string
   /** 余额跌破后仍偏低的提醒间隔（小时）；0 = 只在跌破时发一次 */
   balance_remind_hours: number
+  /** 上游余额对账容差（CNY）；余额+累计消耗的变化超出才记为入账/不明扣减 */
+  reconcile_tolerance_cny: number
   /** 监控后台访问地址，通知卡片里「在监控后台查看」按钮用；空 = 不出按钮 */
   console_url: string
 }

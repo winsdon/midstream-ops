@@ -27,6 +27,9 @@
         <Badge v-if="provider.self_operated" variant="success">
           {{ t('provider.selfOperated') }}
         </Badge>
+        <Badge v-if="(provider.open_anomalies ?? 0) > 0" variant="danger">
+          {{ t('reconcile.badge', { n: provider.open_anomalies }) }}
+        </Badge>
         <Badge v-if="lowBalance" variant="danger">
           {{ t('provider.lowBalanceAlert') }}
         </Badge>
@@ -99,6 +102,15 @@
         >
           <Icon name="dollar" size="sm" />
         </button>
+        <!-- 充值对账：依赖自动采集的余额 + 累计消耗 -->
+        <button
+          v-if="provider.balance_type === 'sub2api'"
+          class="icon-btn relative" :title="t('reconcile.title')"
+          @click="$emit('reconcile', provider)"
+        >
+          <Icon name="shield" size="sm" />
+          <span v-if="(provider.open_anomalies ?? 0) > 0" class="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-red-500"></span>
+        </button>
         <!-- 运营成本仅自营站可录：非自营站成本已由上游实扣完整表达 -->
         <button
           v-if="provider.self_operated"
@@ -159,6 +171,8 @@ defineEmits<{
   costs: [p: Provider]
   /** 打开运营成本弹窗（仅自营站会触发） */
   opcost: [p: Provider]
+  /** 打开充值对账弹窗 */
+  reconcile: [p: Provider]
 }>()
 
 // 必须写完整字面量：Tailwind 扫描源码文本提取类名，拼接的类名会被漏掉

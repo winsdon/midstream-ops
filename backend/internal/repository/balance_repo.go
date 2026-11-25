@@ -124,3 +124,46 @@ func (r *BalanceRepo) DeleteOlderThan(ctx context.Context, before time.Time) (in
 	}
 	return res.RowsAffected()
 }
+
+// EarliestAutoSnapshotAt 返回站点最早一条成功自动采集快照的时刻（对账覆盖起点）；无数据返回 nil。
+func (r *BalanceRepo) EarliestAutoSnapshotAt(ctx context.Context, providerID int64) (*time.Time, error) {
+	var t sql.NullTime
+	err := r.db.QueryRowContext(ctx, `
+		SELECT MIN(created_at) FROM balance_snapshots
+		WHERE provider_id = ? AND source = 'auto' AND error IS NULL`, providerID).Scan(&t)
+	if err != nil || !t.Valid {
+		return nil, err
+	}
+	return &t.Time, nil
+}
+
+// RecentReconcilable 返回站点最近 limit 条可对账快照（成功的自动采集且带指标），按时间升序。
+//
+// 按条数而不是按天数取：采集中断或仪表盘持续失败时，相邻有效点可能相隔数天，
+// 固定天数窗口会凑不齐检测所需的连续 4 点，台阶就永远不被评估。
+func (r *BalanceRepo) RecentReconcilable(ctx context.Context, providerID int64, limit int) ([]*BalanceSnapshot, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, provider_id, balance, currency, source, metrics, error, created_at
+		FROM balance_snapshots
+		WHERE provider_id = ? AND source = 'auto' AND error IS NULL AND balance IS NOT NULL AND metrics IS NOT NULL
+		ORDER BY created_at DESC, id DESC LIMIT ?`, providerID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*BalanceSnapshot
+	for rows.Next() {
+		s, err := scanSnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}

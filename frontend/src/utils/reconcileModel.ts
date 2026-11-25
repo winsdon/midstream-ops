@@ -1,0 +1,60 @@
+// 上游充值记账 / 余额对账的展示规则（纯函数，见 reconcileModel.spec.ts）。
+
+import type { BalanceEventKind, RechargeStatus } from '@/types'
+
+type Variant = 'primary' | 'success' | 'warning' | 'danger' | 'gray' | 'purple'
+
+const STATUS_VARIANT: Record<RechargeStatus, Variant> = {
+  ok: 'success',
+  pending: 'primary',
+  short: 'danger',
+  missing: 'danger',
+  unknown: 'gray'
+}
+
+const KIND_VARIANT: Record<BalanceEventKind, Variant> = {
+  credit: 'success',
+  deduction: 'danger',
+  stats_reset: 'warning'
+}
+
+export function rechargeStatusVariant(status: string): Variant {
+  return STATUS_VARIANT[status as RechargeStatus] ?? 'gray'
+}
+
+export function eventKindVariant(kind: string): Variant {
+  return KIND_VARIANT[kind as BalanceEventKind] ?? 'gray'
+}
+
+/**
+ * 按站点充值倍率推算应到账额度（rate = 1 上游单位折多少元，1 元充 10U 填 0.1）。
+ * 只作为表单默认值，用户可改成上游实际承诺的额度。
+ */
+export function expectedFromPaid(paidCny: number | null | undefined, rate: number | null | undefined): number | null {
+  if (!paidCny || paidCny <= 0) return null
+  const r = rate && rate > 0 ? rate : 1
+  return Math.round((paidCny / r) * 10000) / 10000
+}
+
+/** datetime-local 的无时区本地时间 → 带偏移的 RFC3339（否则后端会当 UTC 解析）。 */
+export function localInputToRFC3339(local: string): string {
+  if (!local) return ''
+  const d = new Date(local)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toISOString()
+}
+
+/** Date → datetime-local 输入框的值（YYYY-MM-DDTHH:mm，本地时区）。 */
+export function toLocalInput(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/**
+ * 后端 RFC3339 → datetime-local 输入框的值（浏览器时区）。
+ * 不能用展示串 occurred_at：它是站点时区，浏览器时区不同时每保存一次就偏移一次。
+ */
+export function isoToLocalInput(iso: string): string {
+  const d = new Date(iso)
+  return iso && !Number.isNaN(d.getTime()) ? toLocalInput(d) : ''
+}

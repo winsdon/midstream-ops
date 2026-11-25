@@ -71,6 +71,10 @@ type StrategySettings struct {
 	// UserBalanceTemplate 支持 {customerName} {userId} {balance} {threshold}；空则用默认模板
 	UserBalanceTemplate string `json:"user_balance_template"`
 
+	// ReconcileToleranceCNY 上游余额对账容差（CNY）：余额+累计消耗的变化在容差内视为正常，
+	// 超出才记为入账/不明扣减；到账核对也按此容差判足额。
+	ReconcileToleranceCNY float64 `json:"reconcile_tolerance_cny"`
+
 	// ConsoleURL 监控后台的访问地址（如 https://monitor.example.com），用于通知卡片里
 	// 「在监控后台查看」按钮；空 = 不出该按钮。
 	ConsoleURL string `json:"console_url"`
@@ -102,6 +106,12 @@ func (s *StrategySettings) normalize() {
 	if s.BalanceRemindHours < 0 {
 		s.BalanceRemindHours = 0
 	}
+	switch {
+	case s.ReconcileToleranceCNY <= 0:
+		s.ReconcileToleranceCNY = defaultReconcileToleranceCNY // 未设置（旧配置无此字段）
+	case s.ReconcileToleranceCNY < minReconcileToleranceCNY:
+		s.ReconcileToleranceCNY = minReconcileToleranceCNY
+	}
 	s.ConsoleURL = normalizeConsoleURL(s.ConsoleURL)
 }
 
@@ -114,6 +124,12 @@ func normalizeConsoleURL(raw string) string {
 	}
 	return strings.TrimRight(u.String(), "/")
 }
+
+// 对账容差默认 ¥1、下限 ¥0.01：低于读数抖动（读余额与读累计消耗相隔数秒）会误报。
+const (
+	defaultReconcileToleranceCNY = 1.0
+	minReconcileToleranceCNY     = 0.01
+)
 
 // defaultBalanceRemindHours 余额持续偏低的默认提醒间隔：一天一次。
 const defaultBalanceRemindHours = 24
@@ -132,6 +148,7 @@ func defaultStrategy() StrategySettings {
 		CreditNotifyChannels:        []string{},
 		DefaultUserBalanceThreshold: 10,
 		UserBalanceNotifyChannels:   []string{},
+		ReconcileToleranceCNY:       defaultReconcileToleranceCNY,
 	}
 }
 

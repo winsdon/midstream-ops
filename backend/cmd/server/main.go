@@ -119,8 +119,15 @@ func main() {
 	creditSvc := service.NewCreditService(creditRepo, alertSvc)
 	creditSvc.SetUserBalanceSource(pg, settingsSvc)
 
-	// AfterSync 钩子：余额预警（采集服务不感知通知渠道，全部在装配层挂接）
-	syncSvc.AfterSync = alertSvc.HandleSyncOutcome
+	// 上游余额对账：余额+累计消耗守恒检测、充值到账核对
+	reconcileSvc := service.NewReconcileService(providerRepo, balanceRepo, repository.NewRechargeRepo(store),
+		settingsSvc, notifier, cfg.Location, cfg.Balance.RetentionDays)
+
+	// AfterSync 钩子：余额预警 + 余额对账（采集服务不感知通知渠道，全部在装配层挂接）
+	syncSvc.AfterSync = func(o service.SyncOutcome) {
+		alertSvc.HandleSyncOutcome(o)
+		reconcileSvc.HandleSyncOutcome(o)
+	}
 	// 倍率变更钩子：倍率预警
 	rateSvc.OnRateChanged = alertSvc.HandleRateChanges
 	// 健康状态转移 → 机器人通知（仅 suspended 与恢复 healthy 两类关键转移）
@@ -249,13 +256,16 @@ func main() {
 	scheduler.SetUsageRollupService(service.NewUsageRollupService(pg, usageDailyRepo, cfg))
 
 	// 装配处理器
+	providerHandler := handler.NewProviderHandler(providerSvc, balanceSvc, costSvc, syncSvc, syncScheduler, rateRepo, cfg, pg, statsSvc)
+	providerHandler.SetAnomalyCounter(reconcileSvc)
 	detectHandler := handler.NewModelDetectHandler(detectSvc)
 	detectHandler.SetModelStore(service.NewDetectModelStore(settingsRepo))
 	handlers := &server.Handlers{
 		Auth:             handler.NewAuthHandler(authSvc),
 		Dashboard:        handler.NewDashboardHandler(statsSvc, cfg, pg),
-		Provider:         handler.NewProviderHandler(providerSvc, balanceSvc, costSvc, syncSvc, syncScheduler, rateRepo, cfg, pg, statsSvc),
+		Provider:         providerHandler,
 		OpCost:           handler.NewOperatingCostHandler(opCostSvc, cfg),
+		Reconcile:        handler.NewReconcileHandler(reconcileSvc, cfg),
 		Stats:            handler.NewStatsHandler(statsSvc, cfg, pg),
 		Rate:             handler.NewRateHandler(rateSvc),
 		Stability:        handler.NewStabilityHandler(probeSvc, pg, cfg),
