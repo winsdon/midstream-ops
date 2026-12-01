@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -15,24 +16,46 @@ import (
 
 // Sub2apiClient 供应商 sub2api 站点客户端（模拟登录取数）。
 type Sub2apiClient struct {
-	httpClient *http.Client
-	timeout    time.Duration
+	httpClient   *http.Client
+	statsClient  *http.Client
+	timeout      time.Duration
+	statsTimeout time.Duration
 }
 
-// NewSub2apiClient 创建客户端。
-func NewSub2apiClient(timeout time.Duration) *Sub2apiClient {
-	if timeout <= 0 {
-		timeout = 15 * time.Second
-	}
+func newSub2apiHTTPClient(timeout time.Duration) *http.Client {
 	transport := &http.Transport{
 		TLSHandshakeTimeout:   20 * time.Second,
 		ResponseHeaderTimeout: timeout,
 		IdleConnTimeout:       30 * time.Second,
 		MaxIdleConns:          20,
 	}
+	return &http.Client{Timeout: timeout + 10*time.Second, Transport: transport}
+}
+
+// NewSub2apiClient 创建客户端。
+func NewSub2apiClient(timeout time.Duration) *Sub2apiClient {
+	return NewSub2apiClientWithStatsTimeout(timeout, timeout)
+}
+
+// NewSub2apiClientWithStatsTimeout 创建客户端，并为重聚合查询（/usage/dashboard/stats）
+// 配置独立的响应头等待超时，避免轻量接口与慢统计接口互相牵制。
+func NewSub2apiClientWithStatsTimeout(timeout, statsTimeout time.Duration) *Sub2apiClient {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	if statsTimeout <= 0 {
+		statsTimeout = timeout
+	}
+	httpClient := newSub2apiHTTPClient(timeout)
+	statsClient := httpClient
+	if statsTimeout != timeout {
+		statsClient = newSub2apiHTTPClient(statsTimeout)
+	}
 	return &Sub2apiClient{
-		httpClient: &http.Client{Timeout: timeout + 10*time.Second, Transport: transport},
-		timeout:    timeout,
+		httpClient:   httpClient,
+		statsClient:  statsClient,
+		timeout:      timeout,
+		statsTimeout: statsTimeout,
 	}
 }
 
@@ -205,10 +228,15 @@ type DashboardStats struct {
 }
 
 // GetDashboardStats 拉取供应商站点仪表盘数据。
+// 该接口在上游是大表聚合 SQL，使用独立长超时客户端，且响应超时后不重复叠打。
 func (c *Sub2apiClient) GetDashboardStats(ctx context.Context, baseURL, accessToken string) (*DashboardStats, error) {
 	url := strings.TrimRight(baseURL, "/") + "/api/v1/usage/dashboard/stats"
 	var stats DashboardStats
-	if err := c.getJSON(ctx, url, accessToken, "仪表盘", &stats); err != nil {
+	client := c.statsClient
+	if client == nil {
+		client = c.httpClient
+	}
+	if err := c.requestJSONWithClient(ctx, client, false, http.MethodGet, url, accessToken, nil, "仪表盘", &stats); err != nil {
 		return nil, err
 	}
 	return &stats, nil
@@ -403,7 +431,19 @@ func (c *Sub2apiClient) postJSON(ctx context.Context, url, accessToken string, b
 
 // requestJSON 统一处理带认证的 JSON 请求：重试、401 识别、envelope 解封。
 func (c *Sub2apiClient) requestJSON(ctx context.Context, method, url, accessToken string, body []byte, what string, dst any) error {
-	resp, err := c.doWithRetry(ctx, func() (*http.Request, error) {
+	return c.requestJSONWithClient(ctx, c.httpClient, true, method, url, accessToken, body, what, dst)
+}
+
+func (c *Sub2apiClient) requestJSONWithClient(
+	ctx context.Context,
+	client *http.Client,
+	retryOnTimeout bool,
+	method, url, accessToken string,
+	body []byte,
+	what string,
+	dst any,
+) error {
+	resp, err := c.doWithRetryClient(ctx, client, retryOnTimeout, func() (*http.Request, error) {
 		var rdr io.Reader
 		if body != nil {
 			rdr = bytes.NewReader(body)
@@ -461,6 +501,15 @@ type requestFactory func() (*http.Request, error)
 // doWithRetry 执行请求，网络层错误（超时/TLS 等）最多重试 2 次，指数退避。
 // HTTP 状态错误（4xx/5xx）不重试，直接返回响应由调用方判断。
 func (c *Sub2apiClient) doWithRetry(ctx context.Context, factory requestFactory) (*http.Response, error) {
+	return c.doWithRetryClient(ctx, c.httpClient, true, factory)
+}
+
+func (c *Sub2apiClient) doWithRetryClient(
+	ctx context.Context,
+	client *http.Client,
+	retryOnTimeout bool,
+	factory requestFactory,
+) (*http.Response, error) {
 	const maxAttempts = 3
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -475,10 +524,14 @@ func (c *Sub2apiClient) doWithRetry(ctx context.Context, factory requestFactory)
 		if err != nil {
 			return nil, err
 		}
-		resp, err := c.httpClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			// Provisioning POSTs may have committed before the timeout; never duplicate them.
 			if req.Method == http.MethodPost && (strings.HasSuffix(req.URL.Path, "/api/v1/keys") || strings.HasSuffix(req.URL.Path, "/api/v1/admin/accounts")) {
+				return nil, err
+			}
+			// 慢统计查询超时后不再叠打重试，避免把上游慢 SQL 堆成多份并拖垮总耗时。
+			if !retryOnTimeout && isTimeoutError(err) {
 				return nil, err
 			}
 			lastErr = err
@@ -487,6 +540,21 @@ func (c *Sub2apiClient) doWithRetry(ctx context.Context, factory requestFactory)
 		return resp, nil
 	}
 	return nil, lastErr
+}
+
+// isTimeoutError 判断是否为超时类错误（含 ResponseHeaderTimeout / http2 headers timeout / DeadlineExceeded）。
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "timeout")
 }
 
 // truncate 按 rune 边界截断，避免把多字节字符切成非法 UTF-8。

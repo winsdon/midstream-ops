@@ -197,13 +197,14 @@ func (s *ProviderSyncService) SyncOne(ctx context.Context, providerID int64, man
 		return &SyncOutcome{Provider: p}, nil
 	}
 	prevBalance := p.LastBalance
+	startedAt := time.Now()
 
 	// 余额采集（登录 → 仪表盘 → 快照落库；错误写入 snap.Error 不上抛）
 	snap, err := s.balanceSvc.collect(ctx, p)
 	if err != nil {
 		// 本地库写入失败才会走到这里
 		outcome := &SyncOutcome{Provider: p, PrevBalance: prevBalance, Err: err}
-		outcome.Failures = s.recordFailure(ctx, p.ID, err.Error())
+		outcome.Failures = s.recordFailure(ctx, p.ID, err.Error(), time.Since(startedAt).Milliseconds())
 		return outcome, err
 	}
 
@@ -230,11 +231,12 @@ func (s *ProviderSyncService) SyncOne(ctx context.Context, providerID int64, man
 		}
 	}
 
+	durationMs := time.Since(startedAt).Milliseconds()
 	if syncErr != nil {
 		outcome.Err = syncErr
-		outcome.Failures = s.recordFailure(ctx, p.ID, syncErr.Error())
+		outcome.Failures = s.recordFailure(ctx, p.ID, syncErr.Error(), durationMs)
 	} else {
-		_ = s.collectorRepo.RecordSuccess(ctx, p.ID, taskSync)
+		_ = s.collectorRepo.RecordSuccess(ctx, p.ID, taskSync, durationMs)
 		// 用现有令牌把余额采回来，说明站点已经可用，冷却牌子不该再挂着。
 		if p.LoginFailures > 0 || p.LoginCooldownUntil != nil {
 			_ = s.providerRepo.ClearLoginCooldown(ctx, p.ID)
@@ -308,8 +310,8 @@ func (s *ProviderSyncService) syncCost(ctx context.Context, p *repository.Provid
 }
 
 // recordFailure 写失败状态并按最新次数计算退避解禁时刻，返回连续失败次数。
-func (s *ProviderSyncService) recordFailure(ctx context.Context, providerID int64, msg string) int {
-	n, err := s.collectorRepo.RecordFailure(ctx, providerID, taskSync, truncate(msg, 500), nil)
+func (s *ProviderSyncService) recordFailure(ctx context.Context, providerID int64, msg string, durationMs int64) int {
+	n, err := s.collectorRepo.RecordFailure(ctx, providerID, taskSync, truncate(msg, 500), nil, durationMs)
 	if err != nil {
 		return 0
 	}

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"time"
 
 	"sub2api-account-monitor/internal/config"
@@ -22,10 +23,20 @@ type BalanceService struct {
 // NewBalanceService 创建 BalanceService。
 func NewBalanceService(providerRepo *repository.ProviderRepo, balanceRepo *repository.BalanceRepo, cfg *config.Config) *BalanceService {
 	timeout := time.Duration(cfg.Balance.TimeoutSeconds) * time.Second
+	statsTimeout := time.Duration(cfg.Balance.StatsTimeoutSeconds) * time.Second
 	if timeout <= 0 {
 		timeout = 15 * time.Second
+		if statsTimeout <= 0 {
+			statsTimeout = 60 * time.Second
+		}
 	}
-	client := NewSub2apiClient(timeout)
+	if statsTimeout <= 0 {
+		statsTimeout = timeout
+	}
+	if statsTimeout < timeout {
+		statsTimeout = timeout
+	}
+	client := NewSub2apiClientWithStatsTimeout(timeout, statsTimeout)
 	newapiClient := NewNewAPIClient(timeout)
 	return &BalanceService{
 		providerRepo: providerRepo,
@@ -87,37 +98,71 @@ func (s *BalanceService) fetchBalanceAndMetrics(ctx context.Context, p *reposito
 	return s.fetchSub2api(ctx, p)
 }
 
-// fetchSub2api sub2api：登录余额 + /usage/dashboard/stats。
+// fetchSub2api sub2api：轻量取余额保底（登录余额或 /auth/me）+ /usage/dashboard/stats 补指标。
+//
+// 与 fetchNewAPI 同构：优先拿到余额，再拉大表聚合的仪表盘统计。仪表盘超时或报错时，
+// 只要已有余额就降级只落余额快照，不把整站打红、不阻断余额告警/倍率/成本同步。
 func (s *BalanceService) fetchSub2api(ctx context.Context, p *repository.Provider) (*float64, *DashboardStats, error) {
 	sess, err := s.tokens.ensure(ctx, p)
 	if err != nil {
 		return nil, nil, err
 	}
 	balance := sess.Balance
+	refreshed := false
 
-	stats, err := s.client.GetDashboardStats(ctx, p.BaseURL, sess.AccessToken)
-	if err != nil {
-		if IsUnauthorized(err) {
+	// 复用缓存 token / refresh token 时登录响应不含余额；先调轻量的 /auth/me 保底，
+	// 同时在轻量接口上完成 401 探测与会话刷新，避免 401 拖到慢仪表盘才发现。
+	if balance == nil {
+		b, bErr := s.client.GetBalance(ctx, p.BaseURL, sess.AccessToken)
+		if bErr != nil && IsUnauthorized(bErr) {
 			sess, err = s.tokens.refresh(ctx, p)
 			if err != nil {
 				return nil, nil, err
 			}
+			refreshed = true
 			balance = sess.Balance
-			stats, err = s.client.GetDashboardStats(ctx, p.BaseURL, sess.AccessToken)
-		}
-		if err != nil {
-			// 仪表盘失败但已有登录余额：返回余额，metrics 为 nil
-			if balance != nil {
-				return balance, nil, nil
+			if balance == nil {
+				b, bErr = s.client.GetBalance(ctx, p.BaseURL, sess.AccessToken)
+			} else {
+				bErr = nil
 			}
-			return nil, nil, err
+		}
+		if bErr != nil && isTimeoutError(bErr) {
+			// 连轻量的 /auth/me 都超时，说明上游整站不可达，不再继续苦等 60s 仪表盘
+			return nil, nil, bErr
+		}
+		if bErr == nil && b != nil {
+			balance = b
 		}
 	}
 
-	// 优先用登录响应的余额；缺失则回退 /auth/me
+	stats, err := s.client.GetDashboardStats(ctx, p.BaseURL, sess.AccessToken)
+	if err != nil && IsUnauthorized(err) && !refreshed {
+		sess, err = s.tokens.refresh(ctx, p)
+		if err != nil {
+			return nil, nil, err
+		}
+		if sess.Balance != nil {
+			balance = sess.Balance
+		} else if balance == nil {
+			if b, bErr := s.client.GetBalance(ctx, p.BaseURL, sess.AccessToken); bErr == nil && b != nil {
+				balance = b
+			}
+		}
+		stats, err = s.client.GetDashboardStats(ctx, p.BaseURL, sess.AccessToken)
+	}
+	if err != nil {
+		// 仪表盘失败但已有余额（登录响应或 /auth/me）：降级返回余额，metrics 为 nil
+		if balance != nil {
+			log.Printf("[balance] 供应商 %s 仪表盘指标拉取失败（余额已获取，降级落库）: %v", p.Name, err)
+			return balance, nil, nil
+		}
+		return nil, nil, err
+	}
+
+	// 兜底：若前面未取到余额（如 /auth/me 瞬时返回非超时错误），再试一次
 	if balance == nil {
-		b, bErr := s.client.GetBalance(ctx, p.BaseURL, sess.AccessToken)
-		if bErr == nil {
+		if b, bErr := s.client.GetBalance(ctx, p.BaseURL, sess.AccessToken); bErr == nil {
 			balance = b
 		}
 	}

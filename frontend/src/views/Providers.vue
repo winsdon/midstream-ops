@@ -147,7 +147,18 @@
                   {{ fmtMoney(p.last_balance) }}
                 </span>
                 <span v-else class="text-gray-400">-</span>
-                <div v-if="p.last_balance_at" class="text-xs text-gray-400">{{ p.last_balance_at }}</div>
+                <div v-if="p.last_balance_at || p.sync_state?.last_duration_ms != null" class="text-xs text-gray-400">
+                  <span v-if="p.last_balance_at">{{ p.last_balance_at }}</span>
+                  <span
+                    v-if="p.sync_state?.last_duration_ms != null"
+                    class="tabular-nums"
+                    :class="[
+                      p.last_balance_at ? 'ml-1.5' : '',
+                      p.sync_state.last_duration_ms >= 10000 ? 'text-amber-600 dark:text-amber-400' : ''
+                    ]"
+                    :title="t('provider.loadDurationTitle')"
+                  >({{ fmtDurationMs(p.sync_state.last_duration_ms) }})</span>
+                </div>
               </td>
               <td>
                 <span v-if="p.today_cost !== null && p.today_cost !== undefined" class="text-gray-900 dark:text-white">
@@ -860,7 +871,7 @@ import { useEnabledNotifyChannels } from '@/composables/useEnabledNotifyChannels
 import { ALL_NOTIFY_CHANNELS } from '@/utils/notifyChannels'
 import { providerApi, settingsApi, type KeyCostsResult, type ProviderPayload, type RefreshAllFailure, type TestConnectionPayload } from '@/api'
 import { errorMessage } from '@/api/client'
-import { fmtDateTime, fmtMoney, fmtNum, moneyClass, todayStr } from '@/utils/format'
+import { fmtDateTime, fmtDurationMs, fmtMoney, fmtNum, moneyClass, todayStr } from '@/utils/format'
 import { useAppStore } from '@/stores/app'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'

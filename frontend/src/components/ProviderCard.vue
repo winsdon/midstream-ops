@@ -65,11 +65,23 @@
       <span class="line-clamp-2">{{ alertText }}</span>
     </div>
 
-    <!-- 底部：更新时间 + 操作 -->
-    <div class="mt-4 flex items-end justify-between border-t border-gray-100 pt-3 dark:border-dark-800">
-      <div>
-        <p class="text-[10px] text-gray-400">{{ t('provider.updatedAt') }}</p>
-        <p class="text-xs text-gray-500 dark:text-dark-400">
+    <!-- 底部：更新时间 + 加载耗时 + 操作 -->
+    <div class="mt-4 flex items-end justify-between gap-2 border-t border-gray-100 pt-3 dark:border-dark-800">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-x-1.5 text-[10px] text-gray-400">
+          <span>{{ t('provider.updatedAt') }}</span>
+          <span
+            v-if="refreshing"
+            class="font-medium tabular-nums text-primary-600 dark:text-primary-400"
+          >· {{ t('provider.loadingElapsed', { duration: liveElapsedText }) }}</span>
+          <span
+            v-else-if="durationText"
+            class="tabular-nums"
+            :class="isSlowDuration ? 'font-medium text-amber-600 dark:text-amber-400' : 'text-gray-400 dark:text-dark-400'"
+            :title="t('provider.loadDurationTitle')"
+          >· {{ t('provider.loadDuration', { duration: durationText }) }}</span>
+        </div>
+        <p class="truncate text-xs text-gray-500 dark:text-dark-400">
           {{ provider.last_balance_at || t('provider.neverSynced') }}
         </p>
       </div>
@@ -137,12 +149,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Provider } from '@/types'
 import Icon from '@/components/icons/Icon.vue'
 import Badge from '@/components/common/Badge.vue'
 import MetricCell from '@/components/MetricCell.vue'
+import { fmtDurationMs } from '@/utils/format'
 import { isLowBalance, providerAlert, providerStatus, type ProviderStatus } from '@/utils/providerModel'
 
 const { t } = useI18n()
@@ -219,6 +232,43 @@ const alertText = computed(() => {
   if (a.kind === 'cooldown') return t('provider.loginCooldown', { time: a.until })
   return t('provider.costSyncError', { error: a.error })
 })
+
+// 加载耗时展示：上次同步耗时（后端持久化）+ 手动刷新时的实时计时
+const SLOW_SYNC_MS = 10_000
+const lastDurationMs = computed(() => props.provider.sync_state?.last_duration_ms ?? null)
+const durationText = computed(() => fmtDurationMs(lastDurationMs.value))
+const isSlowDuration = computed(() => (lastDurationMs.value ?? 0) >= SLOW_SYNC_MS)
+
+const liveElapsedMs = ref(0)
+let elapsedTimer: ReturnType<typeof setInterval> | undefined
+
+function stopElapsedTimer() {
+  if (elapsedTimer !== undefined) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = undefined
+  }
+}
+
+watch(
+  () => props.refreshing,
+  (active) => {
+    stopElapsedTimer()
+    if (!active) {
+      liveElapsedMs.value = 0
+      return
+    }
+    const start = Date.now()
+    liveElapsedMs.value = 0
+    elapsedTimer = setInterval(() => {
+      liveElapsedMs.value = Date.now() - start
+    }, 100)
+  },
+  { immediate: true }
+)
+
+onUnmounted(stopElapsedTimer)
+
+const liveElapsedText = computed(() => fmtDurationMs(liveElapsedMs.value) || '0ms')
 </script>
 
 <style scoped>

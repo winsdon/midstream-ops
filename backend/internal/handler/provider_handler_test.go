@@ -53,9 +53,16 @@ func TestSyncStateDTOUsesConfiguredLocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	lastSuccessAt := time.Date(2026, 7, 28, 16, 30, 0, 0, time.UTC)
+	dur := int64(24350)
 
-	dto := toSyncStateDTO(repository.CollectorState{LastSuccessAt: &lastSuccessAt}, loc)
+	dto := toSyncStateDTO(repository.CollectorState{
+		LastSuccessAt:  &lastSuccessAt,
+		LastDurationMs: &dur,
+	}, loc)
 	if dto.LastSuccessAt == nil || *dto.LastSuccessAt != "2026-07-29 00:30:00" {
 		t.Fatalf("LastSuccessAt = %v, want %q", dto.LastSuccessAt, "2026-07-29 00:30:00")
+	}
+	if dto.LastDurationMs == nil || *dto.LastDurationMs != 24350 {
+		t.Fatalf("LastDurationMs = %v, want 24350", dto.LastDurationMs)
 	}
 }

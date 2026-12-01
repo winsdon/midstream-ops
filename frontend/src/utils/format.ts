@@ -16,6 +16,18 @@ export function fmtMs(v?: number | null): string {
   return Math.round(v) + 'ms'
 }
 
+// 同步/加载耗时格式化：<1s 显示 ms，1s–59.9s 显示 1 位小数秒，>=60s 显示 Xm Ys。
+export function fmtDurationMs(v?: number | null): string {
+  if (v === null || v === undefined || Number.isNaN(v) || v < 0) return ''
+  if (v < 1000) return `${Math.round(v)}ms`
+  const sec = v / 1000
+  if (sec < 59.95) return `${sec.toFixed(1)}s`
+  const totalSec = Math.round(sec)
+  const mins = Math.floor(totalSec / 60)
+  const rem = totalSec % 60
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`
+}
+
 export function fmtPct(v?: number | null, digits = 1): string {
   if (v === null || v === undefined || Number.isNaN(v)) return '-'
   return v.toFixed(digits) + '%'

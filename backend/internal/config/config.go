@@ -125,10 +125,11 @@ type StoreDB struct {
 func (s StoreDB) DSN() string { return s.baseDSN() }
 
 type BalanceConfig struct {
-	IntervalMinutes int `mapstructure:"interval_minutes"`
-	TimeoutSeconds  int `mapstructure:"timeout_seconds"`
-	Concurrency     int `mapstructure:"concurrency"`
-	RetentionDays   int `mapstructure:"retention_days"`
+	IntervalMinutes     int `mapstructure:"interval_minutes"`
+	TimeoutSeconds      int `mapstructure:"timeout_seconds"`
+	StatsTimeoutSeconds int `mapstructure:"stats_timeout_seconds"`
+	Concurrency         int `mapstructure:"concurrency"`
+	RetentionDays       int `mapstructure:"retention_days"`
 }
 
 // CostConfig 上游真实成本同步配置。
@@ -353,6 +354,7 @@ func setDefaults(v *viper.Viper) {
 
 	v.SetDefault("balance.interval_minutes", 30)
 	v.SetDefault("balance.timeout_seconds", 15)
+	v.SetDefault("balance.stats_timeout_seconds", 60)
 	v.SetDefault("balance.concurrency", 3)
 	v.SetDefault("balance.retention_days", 90)
 
@@ -413,7 +415,7 @@ func bindEnvs(v *viper.Viper) {
 		"store_db.host", "store_db.port", "store_db.user",
 		"store_db.password", "store_db.dbname", "store_db.sslmode",
 
-		"balance.interval_minutes", "balance.timeout_seconds",
+		"balance.interval_minutes", "balance.timeout_seconds", "balance.stats_timeout_seconds",
 		"balance.concurrency", "balance.retention_days",
 
 		"cost.interval_minutes", "cost.timeout_seconds",

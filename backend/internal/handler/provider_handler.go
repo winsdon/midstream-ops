@@ -111,6 +111,7 @@ type syncStateDTO struct {
 	LastError           *string `json:"last_error"`
 	ConsecutiveFailures int     `json:"consecutive_failures"`
 	NextEligibleAt      *string `json:"next_eligible_at"`
+	LastDurationMs      *int64  `json:"last_duration_ms,omitempty"`
 }
 
 func formatProviderTime(t time.Time, loc *time.Location) string {
@@ -129,7 +130,11 @@ func costLastError(st repository.CostSyncState) *string {
 }
 
 func toSyncStateDTO(st repository.CollectorState, loc *time.Location) *syncStateDTO {
-	d := &syncStateDTO{ConsecutiveFailures: st.ConsecutiveFailures, LastError: st.LastError}
+	d := &syncStateDTO{
+		ConsecutiveFailures: st.ConsecutiveFailures,
+		LastError:           st.LastError,
+		LastDurationMs:      st.LastDurationMs,
+	}
 	if st.LastRunAt != nil {
 		s := formatProviderTime(*st.LastRunAt, loc)
 		d.LastRunAt = &s
@@ -689,16 +694,23 @@ func (h *ProviderHandler) TestConnection(c *gin.Context) {
 		balance = lr.Balance
 	}
 
-	stats, err := h.balanceSvc.Client().GetDashboardStats(ctx, baseURL, token)
-	if err != nil && balance == nil {
-		// token 模式下仪表盘是唯一验证手段，失败即凭据无效
-		response.Success(c, gin.H{"ok": false, "error": err.Error()})
-		return
-	}
+	// token 模式下先调轻量的 /auth/me 验证凭据并取余额，避免被慢仪表盘卡死或误判凭据无效
 	if balance == nil {
-		if b, bErr := h.balanceSvc.Client().GetBalance(ctx, baseURL, token); bErr == nil {
+		b, bErr := h.balanceSvc.Client().GetBalance(ctx, baseURL, token)
+		if bErr != nil && service.IsUnauthorized(bErr) {
+			response.Success(c, gin.H{"ok": false, "error": bErr.Error()})
+			return
+		}
+		if bErr == nil {
 			balance = b
 		}
+	}
+
+	stats, err := h.balanceSvc.Client().GetDashboardStats(ctx, baseURL, token)
+	if err != nil && balance == nil {
+		// 两个接口都未拿到余额，视为连接或凭据失败
+		response.Success(c, gin.H{"ok": false, "error": err.Error()})
+		return
 	}
 	out := gin.H{"ok": true, "balance": balance}
 	if stats != nil {

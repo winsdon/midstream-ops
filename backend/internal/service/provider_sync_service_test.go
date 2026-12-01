@@ -387,7 +387,7 @@ func TestSyncOneCostFailureDoesNotRecordSiteFailure(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	if _, err := collectorRepo.RecordFailure(ctx, p.ID, taskSync, "旧的成本超时", nil); err != nil {
+	if _, err := collectorRepo.RecordFailure(ctx, p.ID, taskSync, "旧的成本超时", nil, 0); err != nil {
 		t.Fatalf("预置失败记录: %v", err)
 	}
 

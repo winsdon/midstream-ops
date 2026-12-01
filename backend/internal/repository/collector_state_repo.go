@@ -15,6 +15,7 @@ type CollectorState struct {
 	LastError           *string    `json:"last_error"`
 	ConsecutiveFailures int        `json:"consecutive_failures"`
 	NextEligibleAt      *time.Time `json:"next_eligible_at"`
+	LastDurationMs      *int64     `json:"last_duration_ms"`
 }
 
 // CollectorStateRepo 采集健康状态存储。
@@ -25,22 +26,23 @@ type CollectorStateRepo struct {
 // NewCollectorStateRepo 创建 CollectorStateRepo。
 func NewCollectorStateRepo(s *Store) *CollectorStateRepo { return &CollectorStateRepo{db: s.DB()} }
 
-// RecordSuccess 记录一次成功：清零失败计数与退避。
-func (r *CollectorStateRepo) RecordSuccess(ctx context.Context, providerID int64, task string) error {
+// RecordSuccess 记录一次成功：清零失败计数与退避，并写入本次加载耗时（毫秒）。
+func (r *CollectorStateRepo) RecordSuccess(ctx context.Context, providerID int64, task string, durationMs int64) error {
 	now := nowUTC()
 	_, err := r.db.ExecContext(ctx, `
-		INSERT INTO collector_state (provider_id, task, last_run_at, last_success_at, last_error, consecutive_failures, next_eligible_at)
-		VALUES (?,?,?,?,NULL,0,NULL)
+		INSERT INTO collector_state (provider_id, task, last_run_at, last_success_at, last_error, consecutive_failures, next_eligible_at, last_duration_ms)
+		VALUES (?,?,?,?,NULL,0,NULL,?)
 		ON CONFLICT(provider_id, task) DO UPDATE SET
 			last_run_at=excluded.last_run_at, last_success_at=excluded.last_success_at,
-			last_error=NULL, consecutive_failures=0, next_eligible_at=NULL`,
-		providerID, task, now, now)
+			last_error=NULL, consecutive_failures=0, next_eligible_at=NULL,
+			last_duration_ms=excluded.last_duration_ms`,
+		providerID, task, now, now, durationMs)
 	return err
 }
 
-// RecordFailure 记录一次失败：递增计数并写入退避解禁时刻。
+// RecordFailure 记录一次失败：递增计数、写入退避解禁时刻与本次耗时（毫秒）。
 // 返回递增后的连续失败次数（供调用方决定退避）。
-func (r *CollectorStateRepo) RecordFailure(ctx context.Context, providerID int64, task, errMsg string, nextEligible *time.Time) (int, error) {
+func (r *CollectorStateRepo) RecordFailure(ctx context.Context, providerID int64, task, errMsg string, nextEligible *time.Time, durationMs int64) (int, error) {
 	var nextStr *string
 	if nextEligible != nil {
 		s := nextEligible.UTC().Format(time.RFC3339)
@@ -53,14 +55,15 @@ func (r *CollectorStateRepo) RecordFailure(ctx context.Context, providerID int64
 	// 失败记录，回读就会拿到别人的计数，导致退避时长算错。
 	var n int
 	err := r.db.QueryRowContext(ctx, `
-		INSERT INTO collector_state (provider_id, task, last_run_at, last_error, consecutive_failures, next_eligible_at)
-		VALUES (?,?,?,?,1,?)
+		INSERT INTO collector_state (provider_id, task, last_run_at, last_error, consecutive_failures, next_eligible_at, last_duration_ms)
+		VALUES (?,?,?,?,1,?,?)
 		ON CONFLICT(provider_id, task) DO UPDATE SET
 			last_run_at=excluded.last_run_at, last_error=excluded.last_error,
 			consecutive_failures=collector_state.consecutive_failures+1,
-			next_eligible_at=excluded.next_eligible_at
+			next_eligible_at=excluded.next_eligible_at,
+			last_duration_ms=excluded.last_duration_ms
 		RETURNING consecutive_failures`,
-		providerID, task, nowUTC(), errMsg, nextStr).Scan(&n)
+		providerID, task, nowUTC(), errMsg, nextStr, durationMs).Scan(&n)
 	return n, err
 }
 
@@ -79,7 +82,7 @@ func (r *CollectorStateRepo) UpdateBackoff(ctx context.Context, providerID int64
 // Get 读取单个状态；无记录时返回零值。
 func (r *CollectorStateRepo) Get(ctx context.Context, providerID int64, task string) (CollectorState, error) {
 	row := r.db.QueryRowContext(ctx, `
-		SELECT provider_id, task, last_run_at, last_success_at, last_error, consecutive_failures, next_eligible_at
+		SELECT provider_id, task, last_run_at, last_success_at, last_error, consecutive_failures, next_eligible_at, last_duration_ms
 		FROM collector_state WHERE provider_id=? AND task=?`, providerID, task)
 	st, err := scanCollectorState(row)
 	if err == sql.ErrNoRows {
@@ -91,7 +94,7 @@ func (r *CollectorStateRepo) Get(ctx context.Context, providerID int64, task str
 // ListByTask 返回某任务全部供应商的状态。
 func (r *CollectorStateRepo) ListByTask(ctx context.Context, task string) (map[int64]CollectorState, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT provider_id, task, last_run_at, last_success_at, last_error, consecutive_failures, next_eligible_at
+		SELECT provider_id, task, last_run_at, last_success_at, last_error, consecutive_failures, next_eligible_at, last_duration_ms
 		FROM collector_state WHERE task=?`, task)
 	if err != nil {
 		return nil, err
@@ -111,7 +114,7 @@ func (r *CollectorStateRepo) ListByTask(ctx context.Context, task string) (map[i
 // ListByProvider 返回某供应商全部任务的状态。
 func (r *CollectorStateRepo) ListByProvider(ctx context.Context, providerID int64) ([]CollectorState, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT provider_id, task, last_run_at, last_success_at, last_error, consecutive_failures, next_eligible_at
+		SELECT provider_id, task, last_run_at, last_success_at, last_error, consecutive_failures, next_eligible_at, last_duration_ms
 		FROM collector_state WHERE provider_id=?`, providerID)
 	if err != nil {
 		return nil, err
@@ -132,7 +135,8 @@ func scanCollectorState(row interface{ Scan(...any) error }) (CollectorState, er
 	var lastSuccess, nextEligible, lastRun sql.NullTime
 	var st CollectorState
 	var lastErr sql.NullString
-	if err := row.Scan(&st.ProviderID, &st.Task, &lastRun, &lastSuccess, &lastErr, &st.ConsecutiveFailures, &nextEligible); err != nil {
+	var lastDur sql.NullInt64
+	if err := row.Scan(&st.ProviderID, &st.Task, &lastRun, &lastSuccess, &lastErr, &st.ConsecutiveFailures, &nextEligible, &lastDur); err != nil {
 		return st, err
 	}
 	st.LastRunAt = timePtr(lastRun)
@@ -142,5 +146,9 @@ func scanCollectorState(row interface{ Scan(...any) error }) (CollectorState, er
 		st.LastError = &e
 	}
 	st.NextEligibleAt = timePtr(nextEligible)
+	if lastDur.Valid {
+		d := lastDur.Int64
+		st.LastDurationMs = &d
+	}
 	return st, nil
 }

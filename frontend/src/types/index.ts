@@ -145,6 +145,7 @@ export interface ProviderSyncState {
   last_error?: string | null
   consecutive_failures: number
   next_eligible_at?: string | null
+  last_duration_ms?: number | null
 }
 
 // ---- 本站连接（自动建号用）----

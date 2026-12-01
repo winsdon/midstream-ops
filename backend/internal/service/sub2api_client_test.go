@@ -152,3 +152,39 @@ func TestSub2apiRefresh429IsNotRejected(t *testing.T) {
 		t.Errorf("429 应是 ErrRateLimited，实际: %v", err)
 	}
 }
+
+func TestDashboardStatsUsesDedicatedTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(180 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"data":{"today_actual_cost":12.5}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	client := NewSub2apiClientWithStatsTimeout(80*time.Millisecond, 500*time.Millisecond)
+	stats, err := client.GetDashboardStats(context.Background(), srv.URL, "tok")
+	if err != nil {
+		t.Fatalf("GetDashboardStats 应使用独立长超时并成功: %v", err)
+	}
+	if stats.TodayActualCost == nil || *stats.TodayActualCost != 12.5 {
+		t.Fatalf("TodayActualCost = %v, want 12.5", stats.TodayActualCost)
+	}
+}
+
+func TestDashboardStatsTimeoutDoesNotRetry(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(250 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	client := NewSub2apiClientWithStatsTimeout(50*time.Millisecond, 70*time.Millisecond)
+	if _, err := client.GetDashboardStats(context.Background(), srv.URL, "tok"); err == nil {
+		t.Fatal("预期仪表盘请求超时")
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("仪表盘超时不应重试叠打慢查询: calls = %d, want 1", n)
+	}
+}
