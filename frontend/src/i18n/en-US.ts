@@ -383,6 +383,8 @@ export default {
     checks: 'Checks',
     checkCount: '{n} checks',
     noChecksYet: 'Waiting for first check',
+    mergedChecks: 'Merged',
+    mergedChecksHint: 'Verified together with later recharges in the same recovery window; ongoing checks follow the latest recharge in the batch',
     openDeductions: '{n} deductions {amount}',
     checkpointAt: 'Checkpoint',
     snapshotAt: 'Snapshot {at}',

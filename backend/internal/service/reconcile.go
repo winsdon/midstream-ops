@@ -123,6 +123,155 @@ func findArrival(points []ReconcilePoint, r repository.UpstreamRecharge, tol flo
 	return nil
 }
 
+// MatchedArrival 一笔待到账充值匹配到的到账台阶（Index 为输入 recharges 切片下标）。
+type MatchedArrival struct {
+	Index   int
+	Arrival repository.RechargeArrival
+}
+
+// matchArrivals 按时间顺序扫描快照台阶，为所有待到账充值识别到账。
+//
+// 除兼容常规单笔到账外，支持「同步连续失败形成长断档、断档内发生多笔充值」的场景：
+//   - 若某笔待到账充值落于标准窗口 [occurred-2h, arrivalUntil]，按常规规则参与匹配；
+//   - 若多笔待到账充值共同落在一个同步断档台阶 a→b 内（a 早于各笔 occurred+2h，
+//     期间无任何有效快照），则按累计应到最贴近实到增量的连续前缀统一合并核对，
+//     并将实到额度顺序分摊到同批各笔（误差落在同批最后一笔），保持总额守恒；
+//     后续定期对账由同批最后一笔接替起算。
+func matchArrivals(points []ReconcilePoint, recharges []repository.UpstreamRecharge, tol float64, now time.Time) []MatchedArrival {
+	if len(points) < 2 || len(recharges) == 0 {
+		return nil
+	}
+	claimed := make([]repository.RechargeArrival, 0, len(recharges))
+	matched := make(map[int]bool, len(recharges))
+	for i, r := range recharges {
+		if r.Arrival != nil {
+			claimed = append(claimed, *r.Arrival)
+			matched[i] = true
+		} else if now.Sub(r.OccurredAt) > arrivalSearchMaxAge {
+			matched[i] = true
+		}
+	}
+
+	var out []MatchedArrival
+	for j := 1; j < len(points); j++ {
+		a, b := points[j-1], points[j]
+		if isClaimed(claimed, a, b) {
+			continue
+		}
+		spend, ok := spendBetween(a, b)
+		if !ok {
+			continue
+		}
+		credited := b.Balance - a.Balance + spend
+		if credited <= tol {
+			continue
+		}
+
+		var eligible []int
+		for i, r := range recharges {
+			if matched[i] {
+				continue
+			}
+			lo := r.OccurredAt.Add(-rechargeLeadWindow)
+			maxHi := r.OccurredAt.Add(rechargeArriveWindow)
+			if b.At.Before(lo) || b.At.After(maxHi) {
+				continue
+			}
+			inStandard := !b.At.After(arrivalUntil(recharges, i))
+			inGap := a.At.Before(r.OccurredAt.Add(rechargeLeadWindow)) && !hasLaterArrivedBy(recharges, i, a.At)
+			if !inStandard && !inGap {
+				continue
+			}
+			eligible = append(eligible, i)
+		}
+		if len(eligible) == 0 {
+			continue
+		}
+
+		start := -1
+		for pos, idx := range eligible {
+			threshold := math.Max(tol, recharges[idx].CreditedExpected*arrivalMinRatio)
+			if credited > threshold {
+				start = pos
+				break
+			}
+		}
+		if start < 0 {
+			continue
+		}
+
+		sum := recharges[eligible[start]].CreditedExpected
+		bestEnd := start + 1
+		bestErr := math.Abs(credited - sum)
+		for pos := start + 1; pos < len(eligible); pos++ {
+			prevIdx, curIdx := eligible[pos-1], eligible[pos]
+			if hasArrivedBetween(recharges, prevIdx, curIdx) {
+				break
+			}
+			nextSum := sum + recharges[curIdx].CreditedExpected
+			nextErr := math.Abs(credited - nextSum)
+			if nextErr < bestErr {
+				bestErr = nextErr
+				bestEnd = pos + 1
+				sum = nextSum
+			} else {
+				break
+			}
+		}
+
+		batch := eligible[start:bestEnd]
+		rem := credited
+		for pos, idx := range batch {
+			var alloc float64
+			if pos == len(batch)-1 {
+				alloc = rem
+			} else {
+				exp := recharges[idx].CreditedExpected
+				if rem >= exp {
+					alloc = exp
+				} else if rem > 0 {
+					alloc = rem
+				}
+				rem -= alloc
+			}
+			arr := repository.RechargeArrival{
+				BeforeAt:         a.At,
+				BalanceBefore:    a.Balance,
+				CreditedActual:   alloc,
+				ArrivedAt:        b.At,
+				AnchorBalance:    b.Balance,
+				AnchorSnapshotID: b.SnapshotID,
+			}
+			out = append(out, MatchedArrival{Index: idx, Arrival: arr})
+			matched[idx] = true
+		}
+		claimed = append(claimed, repository.RechargeArrival{
+			BeforeAt: a.At, ArrivedAt: b.At, AnchorSnapshotID: b.SnapshotID,
+		})
+	}
+	return out
+}
+
+// hasLaterArrivedBy 第 i 笔之后是否存在已到账充值且其到账时刻不晚于 at。
+func hasLaterArrivedBy(recharges []repository.UpstreamRecharge, i int, at time.Time) bool {
+	for _, next := range recharges[i+1:] {
+		if next.Arrival != nil && !next.Arrival.ArrivedAt.After(at) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasArrivedBetween 下标 prevIdx 与 curIdx 之间是否存在已到账充值。
+func hasArrivedBetween(recharges []repository.UpstreamRecharge, prevIdx, curIdx int) bool {
+	for k := prevIdx + 1; k < curIdx; k++ {
+		if recharges[k].Arrival != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // isClaimed 台阶 a→b 是否已被其他充值认领。
 func isClaimed(claimed []repository.RechargeArrival, a, b ReconcilePoint) bool {
 	for _, c := range claimed {

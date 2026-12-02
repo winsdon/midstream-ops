@@ -77,7 +77,7 @@
           </thead>
           <tbody>
             <TableState :loading="loading" :empty="!recharges.length" :colspan="10" icon="creditCard" />
-            <template v-for="r in recharges" :key="r.id">
+            <template v-for="(r, idx) in recharges" :key="r.id">
               <tr>
                 <td class="whitespace-nowrap text-xs">{{ r.occurred_at }}</td>
                 <td class="text-right">¥{{ displayMoney(r.paid_cny) }}</td>
@@ -111,6 +111,11 @@
                     <Icon :name="expandedId === r.id ? 'chevronUp' : 'chevronDown'" size="xs" />
                     {{ t('reconcile.checkCount', { n: r.check_count }) }}
                   </button>
+                  <span
+                    v-else-if="isMergedIntoLater(r, idx)"
+                    class="text-gray-400"
+                    :title="t('reconcile.mergedChecksHint')"
+                  >{{ t('reconcile.mergedChecks') }}</span>
                   <span v-else class="text-gray-400">{{ r.arrived_at ? t('reconcile.noChecksYet') : '-' }}</span>
                   <span v-if="r.open_deductions > 0" class="mt-1 block font-semibold text-red-600 dark:text-red-400">
                     {{ t('reconcile.openDeductions', { n: r.open_deductions, amount: displayMoney(r.deduction_total) }) }}
@@ -266,6 +271,16 @@ const summaryCards = computed(() => {
     { key: 'unrecorded', main: displayMoney(s?.unrecorded_credit ?? 0), sub: cny(s?.unrecorded_credit ?? 0), alert: false }
   ]
 })
+
+// recharges 按充值时间倒序（最新在上）；若更晚的充值与当前行共享同一到账时刻，
+// 说明它们落在同一个同步断档内合并到账，后续定期对账由同批最后一笔接替。
+function isMergedIntoLater(r: UpstreamRecharge, idx: number): boolean {
+  if (!r.arrived_at) return false
+  for (let i = 0; i < idx; i++) {
+    if (recharges.value[i].arrived_at === r.arrived_at) return true
+  }
+  return false
+}
 
 // .table td 的全局文字色会盖过 td 上的颜色类，着色放在 span 上
 function changeClass(c: RechargeCheck): string {

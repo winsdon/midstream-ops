@@ -339,3 +339,158 @@ func TestReconcileTolerance(t *testing.T) {
 		t.Errorf("rate≤0 回退 1，got %v", got)
 	}
 }
+
+func TestMatchArrivalsOutageMergesBatchAndPreservesEarlier(t *testing.T) {
+	// 复现 walk 真实断档：12-01 09:04 之后同步持续超时，直到 12-02 00:10 恢复；
+	// 期间跨日且发生 4 笔充值（6700×3 + 13400 = 33500），恢复台阶 Δ余额+消耗 = 33503.25。
+	loc := time.FixedZone("CST", 8*3600)
+	at := func(day, h, m int) time.Time { return time.Date(2026, 12, day, h, m, 0, 0, loc) }
+	nov30 := func(h, m int) time.Time { return time.Date(2026, 11, 30, h, m, 0, 0, loc) }
+
+	prevArrived := &repository.RechargeArrival{
+		BeforeAt:         nov30(17, 50),
+		BalanceBefore:    3768.36,
+		CreditedActual:   13400.92,
+		ArrivedAt:        nov30(18, 4),
+		AnchorBalance:    16420.54,
+		AnchorSnapshotID: 100,
+	}
+	recharges := []repository.UpstreamRecharge{
+		{ID: 1, OccurredAt: nov30(14, 30), CreditedExpected: 6690},                           // 早于已到账的 #2，不应被卷入 12-01 断档
+		{ID: 2, OccurredAt: nov30(17, 51), CreditedExpected: 13400, Arrival: prevArrived},     // 已到账
+		{ID: 3, OccurredAt: at(1, 11, 23), CreditedExpected: 6700},                           // 断档内第 1 笔
+		{ID: 4, OccurredAt: at(1, 16, 5), CreditedExpected: 6700},                            // 断档内第 2 笔
+		{ID: 5, OccurredAt: at(1, 17, 20), CreditedExpected: 6700},                           // 断档内第 3 笔
+		{ID: 6, OccurredAt: at(2, 0, 2), CreditedExpected: 13400},                            // 断档内第 4 笔
+	}
+
+	td1, td2 := 10000.0, 120.0
+	points := []ReconcilePoint{
+		{SnapshotID: 200, At: at(1, 9, 4), Balance: 5014.82, Consumed: 200000.0, Today: &td1},
+		{SnapshotID: 201, At: at(2, 0, 10), Balance: 16363.31, Consumed: 222154.76, Today: &td2},
+	}
+
+	got := matchArrivals(points, recharges, 10, at(2, 9, 40))
+	if len(got) != 4 {
+		t.Fatalf("匹配笔数 = %d, want 4: %+v", len(got), got)
+	}
+	wantIdx := []int{2, 3, 4, 5}
+	wantCred := []float64{6700, 6700, 6700, 13403.25}
+	cov := nov30(0, 0)
+	for i, m := range got {
+		if m.Index != wantIdx[i] {
+			t.Fatalf("第 %d 笔下标 = %d, want %d", i, m.Index, wantIdx[i])
+		}
+		if math.Abs(m.Arrival.CreditedActual-wantCred[i]) > 1e-2 {
+			t.Errorf("第 %d 笔实到 = %.4f, want %.4f", i, m.Arrival.CreditedActual, wantCred[i])
+		}
+		if m.Arrival.AnchorSnapshotID != 201 || !m.Arrival.BeforeAt.Equal(at(1, 9, 4)) {
+			t.Errorf("第 %d 笔起算台阶错误: %+v", i, m.Arrival)
+		}
+		a := m.Arrival
+		recharges[m.Index].Arrival = &a
+		status, sf := judgeRecharge(recharges[m.Index], 10, at(2, 9, 40), &cov)
+		if status != RechargeStatusOK || sf != 0 {
+			t.Errorf("第 %d 笔状态 = %s (shortfall=%v), want ok", i, status, sf)
+		}
+	}
+
+	// 同批前 3 笔被下一笔接替，只有最后 1 笔（#6）负责后续定期对账；#2 止于断档前快照 09:04
+	if !checkEnd(recharges, 1).Equal(at(1, 9, 4)) {
+		t.Errorf("#2 对账截止 = %v, want 12-01 09:04", checkEnd(recharges, 1))
+	}
+	for _, idx := range []int{2, 3, 4} {
+		if !checkEnd(recharges, idx).Equal(at(1, 9, 4)) {
+			t.Errorf("#%d 应由同批下一笔接替", idx+1)
+		}
+	}
+	if !checkEnd(recharges, 5).Equal(farFuture) {
+		t.Errorf("#6 应接替后续定期对账, got end=%v", checkEnd(recharges, 5))
+	}
+}
+
+func TestMatchArrivalsPartialAndShortfallInOutage(t *testing.T) {
+	t.Run("断档内先到前 3 笔、第 4 笔在后续快照才到", func(t *testing.T) {
+		rs := []repository.UpstreamRecharge{
+			{ID: 1, OccurredAt: reconcileT0.Add(2 * time.Hour), CreditedExpected: 6700},
+			{ID: 2, OccurredAt: reconcileT0.Add(6 * time.Hour), CreditedExpected: 6700},
+			{ID: 3, OccurredAt: reconcileT0.Add(8 * time.Hour), CreditedExpected: 6700},
+			{ID: 4, OccurredAt: reconcileT0.Add(14 * time.Hour), CreditedExpected: 13400},
+		}
+		pts := []ReconcilePoint{
+			pt(1, 0, 1000, 0, 0),
+			pt(2, 15*60, 21100, 0, 0),      // +20100（仅前 3 笔）
+			pt(3, 15*60+20, 34500, 0, 0),   // +13400（第 4 笔）
+		}
+		got := matchArrivals(pts, rs, 10, reconcileT0.Add(16*time.Hour))
+		if len(got) != 4 {
+			t.Fatalf("匹配数 = %d, want 4: %+v", len(got), got)
+		}
+		for i := 0; i < 3; i++ {
+			if got[i].Arrival.AnchorSnapshotID != 2 || !near(got[i].Arrival.CreditedActual, 6700) {
+				t.Errorf("第 %d 笔应落快照 2 且实到 6700: %+v", i, got[i])
+			}
+		}
+		if got[3].Index != 3 || got[3].Arrival.AnchorSnapshotID != 3 || !near(got[3].Arrival.CreditedActual, 13400) {
+			t.Errorf("第 4 笔应单独落快照 3 且实到 13400: %+v", got[3])
+		}
+	})
+
+	t.Run("合并到账少加 500：最后一笔报到账不足 500", func(t *testing.T) {
+		rs := []repository.UpstreamRecharge{
+			{ID: 1, OccurredAt: reconcileT0.Add(2 * time.Hour), CreditedExpected: 6700},
+			{ID: 2, OccurredAt: reconcileT0.Add(6 * time.Hour), CreditedExpected: 6700},
+			{ID: 3, OccurredAt: reconcileT0.Add(14 * time.Hour), CreditedExpected: 13400},
+		}
+		pts := []ReconcilePoint{
+			pt(1, 0, 1000, 0, 0),
+			pt(2, 15*60, 27300, 0, 0), // +26300（应到 26800，少 500）
+		}
+		got := matchArrivals(pts, rs, 10, reconcileT0.Add(16*time.Hour))
+		if len(got) != 3 {
+			t.Fatalf("匹配数 = %d, want 3", len(got))
+		}
+		cov := reconcileT0.Add(-time.Hour)
+		last := rs[2]
+		a := got[2].Arrival
+		last.Arrival = &a
+		st, sf := judgeRecharge(last, 10, reconcileT0.Add(16*time.Hour), &cov)
+		if st != RechargeStatusShort || !near(sf, 500) {
+			t.Errorf("最后一笔状态 = %s (shortfall=%v), want short(500)", st, sf)
+		}
+	})
+
+	t.Run("快照正常时，旧未到账充值不得跨窗口抢走后续充值的台阶", func(t *testing.T) {
+		rs := []repository.UpstreamRecharge{
+			{ID: 1, OccurredAt: reconcileT0, CreditedExpected: 1000},
+			{ID: 2, OccurredAt: reconcileT0.Add(10 * time.Hour), CreditedExpected: 1000},
+		}
+		pts := []ReconcilePoint{
+			pt(1, 0, 100, 0, 0),
+			pt(2, 60, 100, 0, 0),
+			pt(3, 600, 100, 0, 0),
+			pt(4, 610, 1100, 0, 0), // 10:10 仅第 2 笔到账
+		}
+		got := matchArrivals(pts, rs, 5, reconcileT0.Add(12*time.Hour))
+		if len(got) != 1 || got[0].Index != 1 || got[0].Arrival.AnchorSnapshotID != 4 {
+			t.Fatalf("只应匹配第 2 笔，实际: %+v", got)
+		}
+	})
+}
+
+func TestUnarrivedWindowsClustersOverlaps(t *testing.T) {
+	now := reconcileT0.Add(60 * 24 * time.Hour)
+	rs := []repository.UpstreamRecharge{
+		{ID: 1, OccurredAt: now.Add(-40 * 24 * time.Hour)}, // 独立旧簇
+		{ID: 2, OccurredAt: now.Add(-15 * time.Hour)},      // 近簇
+		{ID: 3, OccurredAt: now.Add(-10 * time.Hour)},      // 与 #2 重叠
+		{ID: 4, OccurredAt: now.Add(-2 * time.Hour)},       // 与 #3 重叠
+	}
+	wins := unarrivedWindows(rs, now)
+	if len(wins) != 2 {
+		t.Fatalf("簇数 = %d, want 2: %+v", len(wins), wins)
+	}
+	if !wins[1].lo.Equal(rs[1].OccurredAt.Add(-rechargeLeadWindow)) || !wins[1].hi.Equal(now) {
+		t.Errorf("近簇窗口 = %+v", wins[1])
+	}
+}

@@ -142,6 +142,22 @@ func (r *BalanceRepo) ReconcilableSince(ctx context.Context, providerID int64, s
 	return r.ReconcilableBetween(ctx, providerID, since, time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC))
 }
 
+// LatestReconcilableBefore 返回站点在 before 之前最近一条可对账快照；无数据时返回 nil, nil。
+// 用于同步中断数小时后的到账识别：无论断档多久，台阶的「前一点」都不会被固定回看窗口裁掉。
+func (r *BalanceRepo) LatestReconcilableBefore(ctx context.Context, providerID int64, before time.Time) (*BalanceSnapshot, error) {
+	row := r.db.QueryRowContext(ctx, `
+		SELECT id, provider_id, balance, currency, source, metrics, error, created_at
+		FROM balance_snapshots
+		WHERE provider_id = ? AND source = 'auto' AND error IS NULL AND balance IS NOT NULL AND metrics IS NOT NULL
+			AND created_at < ?
+		ORDER BY created_at DESC, id DESC LIMIT 1`, providerID, before.UTC())
+	s, err := scanSnapshot(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return s, err
+}
+
 // ReconcilableBetween 返回站点 [from, to] 内的可对账快照，按时间升序。
 func (r *BalanceRepo) ReconcilableBetween(ctx context.Context, providerID int64, from, to time.Time) ([]*BalanceSnapshot, error) {
 	rows, err := r.db.QueryContext(ctx, `

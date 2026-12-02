@@ -383,6 +383,8 @@ export default {
     checks: '对账',
     checkCount: '{n} 次对账',
     noChecksYet: '等待首次对账',
+    mergedChecks: '同批合并',
+    mergedChecksHint: '与同一恢复窗口内的后续充值合并核对，后续定期对账归属同批最后一笔',
     openDeductions: '{n} 次扣减 {amount}',
     checkpointAt: '对账时间',
     snapshotAt: '取值快照 {at}',

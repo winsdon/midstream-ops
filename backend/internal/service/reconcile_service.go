@@ -14,8 +14,6 @@ const (
 	reconcileTimeout = 30 * time.Second // AfterSync 链路上的总超时
 	// arrivalSearchMaxAge 到账识别最多回看的充值时长，与快照默认保留期一致；更早的快照已清理。
 	arrivalSearchMaxAge = 90 * 24 * time.Hour
-	// arrivalLookback 识别窗口起点再往前多取的快照，确保台阶的「前一点」在窗口内。
-	arrivalLookback = 3 * time.Hour
 	// rechargeActiveTail 被下一笔充值接替后，旧充值还继续补算的时长：
 	// 覆盖停机期间漏掉的最后几个对账点，之后视为已结束、不再每轮查询。
 	rechargeActiveTail = 48 * time.Hour
@@ -105,37 +103,74 @@ func (s *ReconcileService) reconcile(ctx context.Context, p *repository.Provider
 	return nil
 }
 
-// detectArrivals 为尚未到账的充值识别到账台阶（每笔单独取 [充值−2h−回看, 截止] 的快照），
-// 回填成功的记入 newly。不限「充值后 48h 内」：升级前登记的、或改过金额 / 时间的旧充值也要能重新识别；
-// 只要快照还在保留期内就能算出来。
-func (s *ReconcileService) detectArrivals(ctx context.Context, providerID int64, recharges []repository.UpstreamRecharge, tol float64, now time.Time) (map[int64]bool, error) {
-	newly := make(map[int64]bool)
-	for i := range recharges {
-		r := &recharges[i]
+type timeWindow struct {
+	lo, hi time.Time
+}
+
+// unarrivedWindows 把所有检索期内的待到账充值合并为互不重叠的时间窗，
+// 避免存在很久之前的未到账记录时每次拉取整段 90 天快照。
+func unarrivedWindows(recharges []repository.UpstreamRecharge, now time.Time) []timeWindow {
+	var wins []timeWindow
+	for _, r := range recharges {
 		if r.Arrival != nil || now.Sub(r.OccurredAt) > arrivalSearchMaxAge {
 			continue
 		}
-		lo, hi := r.OccurredAt.Add(-rechargeLeadWindow), arrivalUntil(recharges, i)
-		snaps, err := s.balances.ReconcilableBetween(ctx, providerID, lo.Add(-arrivalLookback), hi)
+		lo := r.OccurredAt.Add(-rechargeLeadWindow)
+		hi := r.OccurredAt.Add(rechargeArriveWindow)
+		if hi.After(now) {
+			hi = now
+		}
+		if hi.Before(lo) {
+			hi = lo
+		}
+		if len(wins) > 0 && !lo.After(wins[len(wins)-1].hi) {
+			if hi.After(wins[len(wins)-1].hi) {
+				wins[len(wins)-1].hi = hi
+			}
+			continue
+		}
+		wins = append(wins, timeWindow{lo: lo, hi: hi})
+	}
+	return wins
+}
+
+// detectArrivals 为尚未到账的充值识别到账台阶，回填成功的记入 newly。
+//
+// 按重叠窗口分簇拉取快照，并在每簇起点前额外取最近一条有效快照（LatestReconcilableBefore）：
+//   - 即使上游连续失败十几个小时，断档前最后一条快照与恢复后第一条快照仍能构成完整台阶；
+//   - 同一断档内若有多笔充值，由 matchArrivals 合并核对并一并回填；
+//   - 不限「充值后 48h 内」：升级前登记的、或改过金额/时间的旧充值同样能重新识别。
+func (s *ReconcileService) detectArrivals(ctx context.Context, providerID int64, recharges []repository.UpstreamRecharge, tol float64, now time.Time) (map[int64]bool, error) {
+	newly := make(map[int64]bool)
+	for _, w := range unarrivedWindows(recharges, now) {
+		prev, err := s.balances.LatestReconcilableBefore(ctx, providerID, w.lo)
+		if err != nil {
+			return nil, fmt.Errorf("读取前置余额快照: %w", err)
+		}
+		snaps, err := s.balances.ReconcilableBetween(ctx, providerID, w.lo, w.hi)
 		if err != nil {
 			return nil, fmt.Errorf("读取余额快照: %w", err)
 		}
-		a := findArrival(pointsFromSnapshots(snaps), *r, tol, hi, claimedArrivals(recharges, i))
-		if a == nil {
-			continue
+		if prev != nil {
+			snaps = append([]*repository.BalanceSnapshot{prev}, snaps...)
 		}
-		ok, err := s.repo.SetArrival(ctx, r.ID, r.UpdatedAt, *a)
-		if err != nil {
-			return nil, fmt.Errorf("回填到账结果: %w", err)
-		}
-		if !ok {
-			continue // 识别期间这笔充值被改过：下一轮按新版本重算
-		}
-		r.Arrival = a
-		newly[r.ID] = true
-		// 补登 / 改时间后识别出的台阶落在更早充值的对账区间里：越过台阶的旧对账记录作废
-		if err := s.repo.DeleteChecksAfter(ctx, providerID, r.OccurredAt, a.BeforeAt); err != nil {
-			return nil, fmt.Errorf("清理越界对账记录: %w", err)
+		matches := matchArrivals(pointsFromSnapshots(snaps), recharges, tol, now)
+		for _, m := range matches {
+			r := &recharges[m.Index]
+			ok, err := s.repo.SetArrival(ctx, r.ID, r.UpdatedAt, m.Arrival)
+			if err != nil {
+				return nil, fmt.Errorf("回填到账结果: %w", err)
+			}
+			if !ok {
+				continue // 识别期间这笔充值被改过：下一轮按新版本重算
+			}
+			a := m.Arrival
+			r.Arrival = &a
+			newly[r.ID] = true
+			// 补登 / 改时间 / 断档恢复后识别出的台阶落在更早充值的对账区间里：越过台阶的旧对账记录作废
+			if err := s.repo.DeleteChecksAfter(ctx, providerID, r.OccurredAt, a.BeforeAt); err != nil {
+				return nil, fmt.Errorf("清理越界对账记录: %w", err)
+			}
 		}
 	}
 	return newly, nil
@@ -193,9 +228,9 @@ func checkState(r repository.UpstreamRecharge, last *repository.RechargeCheck, p
 	return CheckState{Point: p, Theoretical: p.Balance - last.Diff, Diff: last.Diff, Next: last.CheckpointAt.Add(interval)}, true
 }
 
-// arrivalUntil 第 i 笔充值到账识别的截止：充值后 48h，且不越过下一笔充值的时间窗起点
+// arrivalUntil 第 i 笔充值到账识别的标准截止：充值后 48h，且不越过下一笔充值的时间窗起点
 // （那之后的台阶更可能属于下一笔，避免未到账的前一笔抢走后一笔的到账）。
-// 两笔充值相隔不足 2h 时不收窄，靠 claimedArrivals 按先后分配。
+// 两笔充值相隔不足 2h 时不收窄，由 matchArrivals 按台阶先后与金额拟合分配。
 func arrivalUntil(recharges []repository.UpstreamRecharge, i int) time.Time {
 	r := recharges[i]
 	hi := r.OccurredAt.Add(rechargeArriveWindow)
@@ -205,17 +240,6 @@ func arrivalUntil(recharges []repository.UpstreamRecharge, i int) time.Time {
 		}
 	}
 	return hi
-}
-
-// claimedArrivals 其他充值已认领的到账台阶（同一台阶不能被两笔认领）。
-func claimedArrivals(recharges []repository.UpstreamRecharge, skip int) []repository.RechargeArrival {
-	var out []repository.RechargeArrival
-	for i, r := range recharges {
-		if i != skip && r.Arrival != nil {
-			out = append(out, *r.Arrival)
-		}
-	}
-	return out
 }
 
 // checkEnd 第 i 笔充值的对账截止：其后第一笔已到账充值的台阶前点；没有则不截止。
