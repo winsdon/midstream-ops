@@ -21,7 +21,7 @@ onMounted(async () => {
   applyTheme(queryString(route.query.theme)); locale.value = resolveLocale(queryString(route.query.lang))
   const token = queryString(route.query.token), userID = queryString(route.query.user_id)
   if (token) stripTokenFromUrl()
-  if (!token) { error.value = 'plaza.errors.missingParams'; return }
+  // token 为空（刷新后已被抹掉）时 createSession 会恢复本标签页的会话，恢复不了才报缺参。
   try { await embedPelicanAPI.createSession(token, userID); ready.value = true }
   catch (e) { error.value = e instanceof Error ? e.message : 'plaza.errors.loadFailed' }
 })

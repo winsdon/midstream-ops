@@ -157,12 +157,7 @@ onMounted(async () => {
   const userId = queryString(route.query.user_id)
   // 拿到 token 后立刻从地址栏抹掉：请求失败或用户分享/收藏地址都会泄露明文 token。
   if (token) stripTokenFromUrl()
-
-  if (!token) {
-    fatalError.value = 'plaza.errors.missingParams'
-    loading.value = false
-    return
-  }
+  // token 为空（刷新后已被抹掉）时 createSession 会恢复本标签页的会话，恢复不了才报缺参。
 
   try {
     await createSession(token, userId)
