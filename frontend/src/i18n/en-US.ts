@@ -1212,6 +1212,7 @@ export default {
       grokImagine: 'High-quality images (billed as image-quality)',
       grokImagineVideo: 'Standard video generation',
       grokImagineVideo15: 'Higher-quality video',
+      geminiNanoBanana3: 'Nano Banana 3',
       geminiNanoBanana21: 'Nano Banana 2.1',
       gemini31FlashImage: 'Nano Banana 2 — fast',
       gemini31FlashImagePreview: 'Nano Banana 2 (preview)',

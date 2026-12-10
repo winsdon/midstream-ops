@@ -182,6 +182,7 @@ var mediaModels = map[string]mediaModelSpec{
 	// Gemini 图片（Nano Banana 系列）：走 /v1beta 原生 generateContent，
 	// 与 /v1/images/* 不兼容。标准价同样在 sub2api 的 LiteLLM 表里，本站查不到，
 	// 只有分组配了 image_price_* 时才能预估。
+	"gemini-nano-banana-3":           {Capability: MediaCapImage, SortPriority: 340, SizeMode: SizeModeImageSize},
 	"gemini-nano-banana-2.1":         {Capability: MediaCapImage, SortPriority: 330, SizeMode: SizeModeImageSize},
 	"gemini-3.1-flash-image":         {Capability: MediaCapImage, SortPriority: 320, SizeMode: SizeModeImageSize},
 	"gemini-3.1-flash-image-preview": {Capability: MediaCapImage, SortPriority: 315, SizeMode: SizeModeImageSize},

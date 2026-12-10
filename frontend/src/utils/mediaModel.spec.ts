@@ -631,6 +631,7 @@ describe('Gemini image_size 模式', () => {
   })
 
   it('每个模型都有带 Banana 别名的定位文案 key', () => {
+    expect(mediaModelHintKey('gemini-nano-banana-3')).toBe('media.modelHints.geminiNanoBanana3')
     expect(mediaModelHintKey('gemini-nano-banana-2.1')).toBe('media.modelHints.geminiNanoBanana21')
     expect(mediaModelHintKey('gemini-3.1-flash-image')).toBe('media.modelHints.gemini31FlashImage')
     expect(mediaModelHintKey('gemini-3.1-flash-image-preview')).toBe('media.modelHints.gemini31FlashImagePreview')

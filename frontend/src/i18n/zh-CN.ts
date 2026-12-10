@@ -1208,6 +1208,7 @@ export default {
       grokImagine: '高质量生图（按 image-quality 计费）',
       grokImagineVideo: '标准生视频',
       grokImagineVideo15: '更高质量生视频',
+      geminiNanoBanana3: 'Nano Banana 3',
       geminiNanoBanana21: 'Nano Banana 2.1',
       gemini31FlashImage: 'Nano Banana 2，速度快',
       gemini31FlashImagePreview: 'Nano Banana 2 预览版',

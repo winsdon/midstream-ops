@@ -486,6 +486,8 @@ export function mediaModelHintKey(name: string): string {
       return 'media.modelHints.grokImagineVideo'
     case 'grok-imagine-video-1.5':
       return 'media.modelHints.grokImagineVideo15'
+    case 'gemini-nano-banana-3':
+      return 'media.modelHints.geminiNanoBanana3'
     case 'gemini-nano-banana-2.1':
       return 'media.modelHints.geminiNanoBanana21'
     case 'gemini-3.1-flash-image':

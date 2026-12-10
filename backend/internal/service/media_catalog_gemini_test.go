@@ -8,6 +8,7 @@ import (
 
 // geminiImageModels 用户指定登记的全部 Gemini（Nano Banana）生图模型。
 var geminiImageModels = []string{
+	"gemini-nano-banana-3",
 	"gemini-nano-banana-2.1",
 	"gemini-3.1-flash-image",
 	"gemini-3.1-flash-image-preview",
@@ -74,8 +75,11 @@ func TestGeminiImageModelsUseImageSize(t *testing.T) {
 			t.Fatalf("%s 档位应为 1K/2K/4K（默认 1K 在首位），实得 %v", opt.Name, opt.Resolutions)
 		}
 	}
-	if got[0].Name != "gemini-nano-banana-2.1" {
-		t.Fatalf("最新的 Nano Banana 2.1 应排在最前，实得 %s", got[0].Name)
+	if got[0].Name != "gemini-nano-banana-3" {
+		t.Fatalf("最新的 Nano Banana 3 应排在最前，实得 %s", got[0].Name)
+	}
+	if got[1].Name != "gemini-nano-banana-2.1" {
+		t.Fatalf("Nano Banana 2.1 应紧随其后，实得 %s", got[1].Name)
 	}
 }
 
