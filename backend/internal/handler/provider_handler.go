@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -823,6 +824,98 @@ func (h *ProviderHandler) GroupAccounts(c *gin.Context) {
 		return
 	}
 	response.Success(c, res)
+}
+
+type groupSettlementDTO struct {
+	GroupName      string  `json:"group_name"`
+	SettlementRate float64 `json:"settlement_rate"`
+	UpdatedAt      string  `json:"updated_at"`
+}
+
+// ListGroupSettlements GET /providers/:id/group-settlements
+// 返回该供应商各上游分组已配置的线下结算倍率。
+func (h *ProviderHandler) ListGroupSettlements(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	if _, err := h.svc.Repo().GetByID(c.Request.Context(), id); err != nil {
+		response.NotFound(c, "供应商不存在")
+		return
+	}
+	if h.costSvc == nil {
+		response.InternalError(c, "成本服务未就绪")
+		return
+	}
+	items, err := h.costSvc.GroupSettlements(c.Request.Context(), id)
+	if err != nil {
+		response.InternalError(c, "查询失败: "+err.Error())
+		return
+	}
+	out := make([]groupSettlementDTO, 0, len(items))
+	for _, it := range items {
+		out = append(out, groupSettlementDTO{
+			GroupName:      it.GroupName,
+			SettlementRate: it.SettlementRate,
+			UpdatedAt:      formatProviderTime(it.UpdatedAt, h.cfg.Location),
+		})
+	}
+	response.Success(c, gin.H{"items": out, "total": len(out)})
+}
+
+type saveGroupSettlementRequest struct {
+	GroupName      string   `json:"group_name"`
+	SettlementRate *float64 `json:"settlement_rate"`
+}
+
+func validateGroupSettlementRequest(req saveGroupSettlementRequest) (string, float64, string) {
+	groupName := strings.TrimSpace(req.GroupName)
+	if groupName == "" {
+		return "", 0, "group_name 必填"
+	}
+	if req.SettlementRate == nil {
+		return "", 0, "settlement_rate 必填"
+	}
+	rate := *req.SettlementRate
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 || rate > 10000 {
+		return "", 0, "settlement_rate 须为 (0, 10000] 内的有效正数"
+	}
+	if math.Abs(rate-1) <= 1e-9 {
+		rate = 1
+	}
+	return groupName, rate, ""
+}
+
+// SaveGroupSettlement PUT /providers/:id/group-settlements
+// 设置或重置（传 1）某上游分组的线下结算倍率，修改后对历史和今日成本查询即时生效。
+func (h *ProviderHandler) SaveGroupSettlement(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	if _, err := h.svc.Repo().GetByID(c.Request.Context(), id); err != nil {
+		response.NotFound(c, "供应商不存在")
+		return
+	}
+	if h.costSvc == nil {
+		response.InternalError(c, "成本服务未就绪")
+		return
+	}
+	var req saveGroupSettlementRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "请求体格式错误")
+		return
+	}
+	groupName, rate, errMsg := validateGroupSettlementRequest(req)
+	if errMsg != "" {
+		response.BadRequest(c, errMsg)
+		return
+	}
+	if err := h.costSvc.SetGroupSettlementRate(c.Request.Context(), id, groupName, rate); err != nil {
+		response.InternalError(c, "保存失败: "+err.Error())
+		return
+	}
+	response.Success(c, gin.H{"group_name": groupName, "settlement_rate": rate})
 }
 
 // KeyCosts GET /providers/:id/costs?start=&end=

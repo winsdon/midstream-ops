@@ -10,14 +10,20 @@ vi.mock('vue', async (importOriginal) => ({
 
 const api = vi.hoisted(() => ({
   connect: vi.fn(),
+  list: vi.fn(async () => ({ items: [] })),
   get: vi.fn(async () => ({ configured: true })),
   localGroups: vi.fn(async () => ({ items: [
     { id: 1, name: 'vip', platform: 'openai', rate: 1 },
     { id: 2, name: 'vip', platform: 'anthropic', rate: 2 },
     { id: 3, name: 'gemini', platform: 'gemini', rate: 1 }
-  ] }))
+  ] })),
+  current: vi.fn(async (): Promise<{ items: unknown[] }> => ({ items: [] })),
+  accounts: vi.fn(async (): Promise<{ items: unknown[] }> => ({ items: [] })),
+  groupAccounts: vi.fn(async (): Promise<{ items: unknown[]; source: string }> => ({ items: [], source: 'live_keys' })),
+  groupSettlements: vi.fn(async (): Promise<{ items: unknown[]; total: number }> => ({ items: [], total: 0 })),
+  saveGroupSettlement: vi.fn()
 }))
-vi.mock('@/api', () => ({ selfApi: api, provisionApi: api, providerApi: {}, rateApi: {} }))
+vi.mock('@/api', () => ({ selfApi: api, provisionApi: api, providerApi: api, rateApi: api }))
 vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError: vi.fn(), showSuccess: vi.fn() }) }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 
@@ -40,15 +46,52 @@ function setup(component: unknown, overrides = {}) {
 afterEach(() => {
   for (const scope of scopes.splice(0)) scope.stop()
   api.connect.mockReset()
+  api.saveGroupSettlement.mockReset()
 })
 
 describe('new-api group provisioning', () => {
-  it('allows selecting new-api groups but not deleted groups', () => {
+  it('allows selecting new-api groups but not deleted or synthetic groups', () => {
     const { state } = setup(ProviderGroupsDialog)
     expect(state.canSelect({ deleted: false })).toBe(true)
     expect(state.canSelect({ deleted: true })).toBe(false)
+    expect(state.canSelect({ deleted: false, synthetic: true })).toBe(false)
     state.toggle({ entity_name: 'vip', deleted: false })
     expect(state.selected.value.has('vip')).toBe(true)
+    state.toggle({ entity_name: 'key-only', deleted: false, synthetic: true })
+    expect(state.selected.value.has('key-only')).toBe(false)
+  })
+
+  it('loads, edits and resets upstream group settlement rates including key-only groups', async () => {
+    api.current.mockResolvedValueOnce({
+      items: [{ id: 10, scope: 'upstream', provider_id: 7, entity_type: 'group', entity_id: 'vip', entity_name: 'vip', rate: 1, platform: 'anthropic', first_seen_at: '', last_seen_at: '', deleted: false }]
+    })
+    api.groupAccounts.mockResolvedValueOnce({
+      source: 'live_keys',
+      items: [{ group: 'awsb-all-DK', accounts: [{ id: 99, name: '【k】awsb-all-DK-1', platform: 'anthropic', status: 'active', rate_multiplier: 1 }] }]
+    })
+    api.groupSettlements.mockResolvedValueOnce({
+      items: [{ group_name: 'awsb-all-DK', settlement_rate: 3, updated_at: '2026-12-15 12:00:00' }],
+      total: 1
+    })
+
+    const { state } = setup(ProviderGroupsDialog)
+    await state.load()
+
+    expect(state.displayGroups.value.map((g: { entity_name: string }) => g.entity_name)).toEqual(['vip', 'awsb-all-DK'])
+    expect(state.settlementOf('awsb-all-DK')).toBe(3)
+    expect(state.settlementOf('vip')).toBe(1)
+
+    state.startEditSettlement('vip')
+    state.editingRate.value = '2.5'
+    api.saveGroupSettlement.mockResolvedValueOnce({ group_name: 'vip', settlement_rate: 2.5 })
+    await state.commitSettlement('vip', Number(state.editingRate.value))
+    expect(api.saveGroupSettlement).toHaveBeenCalledWith(7, 'vip', 2.5)
+    expect(state.settlementOf('vip')).toBe(2.5)
+
+    api.saveGroupSettlement.mockResolvedValueOnce({ group_name: 'awsb-all-DK', settlement_rate: 1 })
+    await state.resetSettlement('awsb-all-DK')
+    expect(api.saveGroupSettlement).toHaveBeenCalledWith(7, 'awsb-all-DK', 1)
+    expect(state.settlementOf('awsb-all-DK')).toBe(1)
   })
 
   it('starts without a protocol and blocks submission', async () => {

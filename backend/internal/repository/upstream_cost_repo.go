@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -151,13 +152,16 @@ func (r *UpstreamCostRepo) UpsertMappings(ctx context.Context, maps []UpstreamKe
 // 那会把成本整个抹平、利润凭空变好看，比报错更危险。
 const rateExpr = `CASE WHEN p.recharge_rate > 0 THEN p.recharge_rate ELSE 1 END`
 
+// settlementRateExpr 上游分组线下结算倍率（跑付结算覆盖），非正值兜底为 1。
+const settlementRateExpr = `CASE WHEN c.settlement_rate > 0 THEN c.settlement_rate ELSE 1 END`
+
 // actualCostExpr 自营站剔除 + 折 CNY 后的实扣求和表达式（三个聚合函数共用，口径必须一致）。
 //
 // 自营站的上游实扣是左手倒右手，不是真实支出，故置 0。用 CASE 置零而非 WHERE
 // 过滤行：过滤会让账号从结果 map 里消失，StatsService 随即判成 CostMatched=false，
 // 触发前端「成本不完整、利润被高估 ⚠」告警。自营站成本为 0 是有意为之，不是数据缺失。
 const actualCostExpr = `COALESCE(SUM(CASE WHEN p.self_operated THEN 0
-	ELSE c.actual_cost * (` + rateExpr + `) END),0)`
+	ELSE c.actual_cost * (` + settlementRateExpr + `) * (` + rateExpr + `) END),0)`
 
 // officialCostExpr 折 CNY 后的官价求和表达式。
 //
@@ -195,10 +199,33 @@ const canonicalCostsSQL = `WITH observed_costs AS (
 	WINDOW identity_window AS (PARTITION BY identity_platform, identity_site, identity_key,
 		upstream_key_id, account_id, usage_date)
 ), canonical_costs AS (
-	SELECT id, provider_id, upstream_key_id, key_name, account_id, usage_date,
-		retained_actual_cost AS actual_cost, retained_official_cost AS official_cost,
-		retained_requests AS requests, synced_at
-	FROM ranked_costs WHERE copy_rank = 1
+	SELECT rc.id, rc.provider_id, rc.upstream_key_id, rc.key_name, rc.account_id, rc.usage_date,
+		rc.retained_actual_cost AS actual_cost, rc.retained_official_cost AS official_cost,
+		rc.retained_requests AS requests, rc.synced_at,
+		cg.group_name,
+		CASE WHEN gs.settlement_rate > 0 THEN gs.settlement_rate ELSE 1 END AS settlement_rate
+	FROM ranked_costs rc
+	LEFT JOIN upstream_key_map km
+		ON km.provider_id = rc.provider_id AND km.upstream_key_id = rc.upstream_key_id
+	CROSS JOIN LATERAL (
+		SELECT COALESCE(
+			NULLIF(BTRIM(km.group_name), ''),
+			(SELECT BTRIM(uc.upstream_group) FROM upstream_connections uc
+			 WHERE uc.provider_id = rc.provider_id
+			   AND uc.status = 'active'
+			   AND BTRIM(uc.upstream_group) <> ''
+			   AND (
+			       (rc.upstream_key_id > 0 AND uc.upstream_key_id = rc.upstream_key_id)
+			       OR (COALESCE(rc.account_id, km.account_id) IS NOT NULL AND uc.local_account_id = COALESCE(rc.account_id, km.account_id))
+			   )
+			 ORDER BY CASE WHEN uc.upstream_key_id = rc.upstream_key_id THEN 0 ELSE 1 END, uc.id DESC
+			 LIMIT 1),
+			''
+		) AS group_name
+	) cg
+	LEFT JOIN upstream_group_settlements gs
+		ON gs.provider_id = rc.provider_id AND gs.group_name = cg.group_name
+	WHERE rc.copy_rank = 1
 )
 `
 
@@ -302,9 +329,11 @@ func (r *UpstreamCostRepo) CostByProvider(ctx context.Context, startDate, endDat
 type KeyCostRow struct {
 	UpstreamKeyID  int64    `json:"upstream_key_id"`
 	KeyName        string   `json:"key_name"`
+	GroupName      string   `json:"group_name"`
 	AccountID      *int64   `json:"account_id"`
 	AccountName    string   `json:"account_name"`
 	RateMultiplier *float64 `json:"rate_multiplier"`
+	SettlementRate float64  `json:"settlement_rate"`
 	ActualCost     float64  `json:"actual_cost"`
 	OfficialCost   float64  `json:"official_cost"`
 	Matched        bool     `json:"matched"`
@@ -314,21 +343,21 @@ type KeyCostRow struct {
 
 // KeyCosts 返回某供应商在区间内的 per-key 成本明细（按实扣降序）。
 //
-// 同样折 CNY：明细之和要能对上统计页的站点合计，两处口径必须一致。
+// 同样乘分组结算倍率并折 CNY：明细之和要能对上统计页的站点合计，两处口径必须一致。
 // 这里不做自营剔除——本视图是「这个站的 key 各花了多少」，自营站也要看得见明细。
 func (r *UpstreamCostRepo) KeyCosts(ctx context.Context, providerID int64, startDate, endDate string) ([]KeyCostRow, error) {
 	rows, err := r.db.QueryContext(ctx, canonicalCostsSQL+`
-		SELECT c.upstream_key_id, c.key_name, c.account_id,
-		       COALESCE(m.account_name,''), m.rate_multiplier,
-		       COALESCE(SUM(c.actual_cost * (`+rateExpr+`)),0),
+		SELECT c.upstream_key_id, c.key_name, c.group_name, c.account_id,
+		       COALESCE(m.account_name,''), m.rate_multiplier, c.settlement_rate,
+		       COALESCE(SUM(c.actual_cost * (`+settlementRateExpr+`) * (`+rateExpr+`)),0) AS actual_cost_cny,
 		       `+officialCostExpr+`
 		FROM canonical_costs c
 		JOIN providers p ON p.id = c.provider_id
 		LEFT JOIN upstream_key_map m
 		       ON m.provider_id = c.provider_id AND m.upstream_key_id = c.upstream_key_id
 		WHERE c.provider_id = ?
-		GROUP BY c.upstream_key_id, c.key_name, c.account_id, m.account_name, m.rate_multiplier
-		ORDER BY 6 DESC`, startDate, endDate, providerID)
+		GROUP BY c.upstream_key_id, c.key_name, c.group_name, c.account_id, m.account_name, m.rate_multiplier, c.settlement_rate
+		ORDER BY actual_cost_cny DESC`, startDate, endDate, providerID)
 	if err != nil {
 		return nil, err
 	}
@@ -338,8 +367,8 @@ func (r *UpstreamCostRepo) KeyCosts(ctx context.Context, providerID int64, start
 		var k KeyCostRow
 		var accID sql.NullInt64
 		var rate sql.NullFloat64
-		if err := rows.Scan(&k.UpstreamKeyID, &k.KeyName, &accID, &k.AccountName, &rate,
-			&k.ActualCost, &k.OfficialCost); err != nil {
+		if err := rows.Scan(&k.UpstreamKeyID, &k.KeyName, &k.GroupName, &accID, &k.AccountName, &rate,
+			&k.SettlementRate, &k.ActualCost, &k.OfficialCost); err != nil {
 			return nil, err
 		}
 		if accID.Valid {
@@ -352,6 +381,97 @@ func (r *UpstreamCostRepo) KeyCosts(ctx context.Context, providerID int64, start
 			k.RateMultiplier = &v
 		}
 		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+// GroupSettlement 上游分组线下结算倍率配置行。
+type GroupSettlement struct {
+	ProviderID     int64     `json:"provider_id"`
+	GroupName      string    `json:"group_name"`
+	SettlementRate float64   `json:"settlement_rate"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// SetGroupSettlementRate 设置某上游站点某分组的结算倍率。
+// rate 为 1（±1e-9）时删除覆盖记录回到默认 1，避免表内堆积无意义行。
+func (r *UpstreamCostRepo) SetGroupSettlementRate(ctx context.Context, providerID int64, groupName string, rate float64) error {
+	groupName = strings.TrimSpace(groupName)
+	if groupName == "" {
+		return fmt.Errorf("group_name 不能为空")
+	}
+	if !(rate > 0) || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return fmt.Errorf("settlement_rate 须为正数")
+	}
+	if math.Abs(rate-1) <= 1e-9 {
+		_, err := r.db.ExecContext(ctx,
+			`DELETE FROM upstream_group_settlements WHERE provider_id = ? AND group_name = ?`,
+			providerID, groupName)
+		return err
+	}
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO upstream_group_settlements (provider_id, group_name, settlement_rate, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(provider_id, group_name) DO UPDATE SET
+			settlement_rate = excluded.settlement_rate,
+			updated_at      = excluded.updated_at`,
+		providerID, groupName, rate, nowUTC())
+	return err
+}
+
+// ProviderGroupSettlements 返回指定供应商下全部已配置的分组结算倍率。
+func (r *UpstreamCostRepo) ProviderGroupSettlements(ctx context.Context, providerID int64) ([]GroupSettlement, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT provider_id, group_name, settlement_rate, updated_at
+		FROM upstream_group_settlements
+		WHERE provider_id = ?
+		ORDER BY lower(group_name), group_name`, providerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]GroupSettlement, 0)
+	for rows.Next() {
+		var item GroupSettlement
+		if err := rows.Scan(&item.ProviderID, &item.GroupName, &item.SettlementRate, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if item.SettlementRate <= 0 {
+			item.SettlementRate = 1
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// GroupSettlementRates 返回 provider_id → group_name → settlement_rate 映射（providerID 为 nil 时查全表）。
+func (r *UpstreamCostRepo) GroupSettlementRates(ctx context.Context, providerID *int64) (map[int64]map[string]float64, error) {
+	query := `SELECT provider_id, group_name, settlement_rate FROM upstream_group_settlements`
+	var args []any
+	if providerID != nil {
+		query += ` WHERE provider_id = ?`
+		args = append(args, *providerID)
+	}
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]map[string]float64)
+	for rows.Next() {
+		var pid int64
+		var group string
+		var rate float64
+		if err := rows.Scan(&pid, &group, &rate); err != nil {
+			return nil, err
+		}
+		if rate <= 0 {
+			continue
+		}
+		if out[pid] == nil {
+			out[pid] = make(map[string]float64)
+		}
+		out[pid][group] = rate
 	}
 	return out, rows.Err()
 }

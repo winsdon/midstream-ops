@@ -55,6 +55,12 @@
                 :label="t('rates.currentRate')"
               />
               <SortableTh
+                v-if="scope === 'upstream'"
+                class="text-right" align="right"
+                sort-key="settlementRate" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
+                :label="t('rates.settlementRate')"
+              />
+              <SortableTh
                 class="text-right" align="right"
                 sort-key="prevRate" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
                 :label="t('rates.prevRate')"
@@ -76,7 +82,7 @@
             </tr>
           </thead>
           <tbody>
-            <TableState :loading="loading" :empty="!filtered.length" :colspan="8" icon="trendingUp" />
+            <TableState :loading="loading" :empty="!filtered.length" :colspan="scope === 'upstream' ? 9 : 8" icon="trendingUp" />
             <tr v-for="r in sortedRows" :key="r.id" :class="{ 'opacity-50': r.deleted }">
               <td v-if="scope === 'upstream'" class="text-gray-600 dark:text-dark-300">{{ providerName(r.provider_id) }}</td>
               <td v-else>
@@ -89,6 +95,46 @@
                 <span v-if="r.deleted" class="ml-1 badge badge-gray !text-[10px]">{{ t('rates.gone') }}</span>
               </td>
               <td class="text-right font-semibold">×{{ fmtRate(r.rate) }}</td>
+              <td v-if="scope === 'upstream'" class="text-right">
+                <div v-if="editingRowId === r.id" class="inline-flex items-center justify-end gap-1">
+                  <input
+                    v-model="editingSettlement"
+                    type="number"
+                    step="any"
+                    min="0.0001"
+                    max="10000"
+                    class="input !w-20 !px-2 !py-0.5 text-right text-xs"
+                    :disabled="savingRowId === r.id"
+                    @keydown.enter.prevent="saveSettlement(r)"
+                    @keydown.esc.prevent="cancelEditSettlement"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-primary !px-2 !py-0.5 text-xs"
+                    :disabled="savingRowId === r.id"
+                    @click="saveSettlement(r)"
+                  >{{ t('common.save') }}</button>
+                  <button
+                    type="button"
+                    class="text-xs text-gray-400 hover:text-gray-600 dark:hover:text-dark-200"
+                    :disabled="savingRowId === r.id"
+                    @click="cancelEditSettlement"
+                  >{{ t('common.cancel') }}</button>
+                </div>
+                <button
+                  v-else
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs transition-colors"
+                  :class="(r.settlement_rate ?? 1) !== 1
+                    ? 'border-amber-300 bg-amber-50 font-semibold text-amber-700 hover:bg-amber-100 dark:border-amber-700/60 dark:bg-amber-900/30 dark:text-amber-300'
+                    : 'border-transparent text-gray-500 hover:border-gray-200 hover:bg-gray-50 hover:text-primary-600 dark:text-dark-400 dark:hover:border-dark-700 dark:hover:bg-dark-800'"
+                  :title="t('rates.settlementRateHint')"
+                  @click="startEditSettlement(r)"
+                >
+                  <span>×{{ fmtRate(r.settlement_rate ?? 1) }}</span>
+                  <Icon name="edit" size="xs" />
+                </button>
+              </td>
               <td class="text-right text-gray-400">
                 {{ r.prev_rate !== undefined && r.prev_rate !== null ? '×' + fmtRate(r.prev_rate) : '-' }}
               </td>
@@ -159,6 +205,7 @@ import { useTableSort } from '@/composables/useTableSort'
 import type { Provider, RateSnapshotItem } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Badge from '@/components/common/Badge.vue'
+import Icon from '@/components/icons/Icon.vue'
 import TableState from '@/components/common/TableState.vue'
 import SortableTh from '@/components/common/SortableTh.vue'
 import LoadingState from '@/components/common/LoadingState.vue'
@@ -225,12 +272,49 @@ const { sortKey, sortOrder, sorted: sortedRows, toggle: sortBy } = useTableSort<
     entityType: (r) => r.entity_type,
     entityName: (r) => r.entity_name,
     rate: (r) => r.rate,
+    settlementRate: (r) => r.settlement_rate ?? 1,
     prevRate: (r) => r.prev_rate ?? null,
     delta: (r) => delta(r),
     since: (r) => r.first_seen_at,
     lastSeen: (r) => r.last_seen_at
   }
 )
+
+const editingRowId = ref<number | null>(null)
+const editingSettlement = ref('1')
+const savingRowId = ref<number | null>(null)
+
+function startEditSettlement(r: RateSnapshotItem) {
+  editingRowId.value = r.id
+  editingSettlement.value = fmtRate(r.settlement_rate ?? 1)
+}
+
+function cancelEditSettlement() {
+  editingRowId.value = null
+}
+
+async function saveSettlement(r: RateSnapshotItem) {
+  const num = Number(editingSettlement.value)
+  if (!Number.isFinite(num) || num <= 0 || num > 10000) {
+    app.showError(t('provider.settlementRateInvalid'))
+    return
+  }
+  savingRowId.value = r.id
+  try {
+    const res = await providerApi.saveGroupSettlement(r.provider_id, r.entity_name, num)
+    items.value = items.value.map((item) =>
+      item.provider_id === r.provider_id && item.entity_name === r.entity_name
+        ? { ...item, settlement_rate: res.settlement_rate }
+        : item
+    )
+    editingRowId.value = null
+    app.showSuccess(t('provider.settlementRateSaved', { group: r.entity_name, rate: fmtRate(res.settlement_rate) }))
+  } catch (e) {
+    app.showError(errorMessage(e))
+  } finally {
+    savingRowId.value = null
+  }
+}
 
 function setScope(s: 'upstream' | 'local') {
   scope.value = s

@@ -259,6 +259,8 @@ func main() {
 	// 装配处理器
 	providerHandler := handler.NewProviderHandler(providerSvc, balanceSvc, costSvc, syncSvc, syncScheduler, rateRepo, cfg, pg, statsSvc)
 	providerHandler.SetAnomalyCounter(reconcileSvc)
+	rateHandler := handler.NewRateHandler(rateSvc)
+	rateHandler.SetSettlementReader(costRepo)
 	detectHandler := handler.NewModelDetectHandler(detectSvc)
 	detectHandler.SetModelStore(service.NewDetectModelStore(settingsRepo))
 	handlers := &server.Handlers{
@@ -268,7 +270,7 @@ func main() {
 		OpCost:           handler.NewOperatingCostHandler(opCostSvc, cfg),
 		Reconcile:        handler.NewReconcileHandler(reconcileSvc, cfg),
 		Stats:            handler.NewStatsHandler(statsSvc, cfg, pg),
-		Rate:             handler.NewRateHandler(rateSvc),
+		Rate:             rateHandler,
 		Stability:        handler.NewStabilityHandler(probeSvc, pg, cfg),
 		Detect:           detectHandler,
 		Pelican:          pelicanHandler,

@@ -3,7 +3,7 @@
     <p class="mb-3 text-sm text-gray-500 dark:text-dark-400">{{ provider?.name }}</p>
     <p v-if="matchHint" class="mb-3 text-xs" :class="matchHintTone">{{ matchHint }}</p>
     <LoadingState v-if="loading" />
-    <EmptyState v-else-if="!upstreamGroups.length" icon="sort" :title="t('provider.noGroups')" />
+    <EmptyState v-else-if="!displayGroups.length" icon="sort" :title="t('provider.noGroups')" />
     <div v-else class="max-h-[60vh] space-y-5 overflow-y-auto">
       <div v-for="sec in groupedGroups" :key="sec.platform" class="space-y-2">
         <h4
@@ -16,7 +16,7 @@
         </h4>
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div
-            v-for="g in sec.groups" :key="g.id"
+            v-for="g in sec.groups" :key="g.entity_name"
             class="rounded-xl border p-3 text-left dark:border-dark-700"
             :class="cardClass(g)"
           >
@@ -32,19 +32,75 @@
                 <p class="truncate text-sm font-medium text-gray-900 dark:text-white" :title="g.entity_name">
                   {{ g.entity_name }}
                 </p>
-                <p class="mt-1 inline-block rounded-md bg-primary-50 px-2 py-0.5 text-xs font-semibold text-primary-700 dark:bg-primary-900/30 dark:text-primary-300">
-                  ×{{ formatRate(g.rate) }}
-                </p>
-                <button
-                  type="button"
-                  class="ml-2 text-xs"
-                  :class="matched(g).length ? 'text-primary-600 hover:underline dark:text-primary-400' : 'text-gray-400'"
-                  @click="toggleExpand(g.entity_name)"
+                <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                  <span
+                    v-if="!g.synthetic"
+                    class="inline-block rounded-md bg-primary-50 px-2 py-0.5 text-xs font-semibold text-primary-700 dark:bg-primary-900/30 dark:text-primary-300"
+                  >
+                    ×{{ formatRate(g.rate) }}
+                  </span>
+                  <button
+                    v-if="editingGroup !== g.entity_name"
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs transition-colors"
+                    :class="settlementOf(g.entity_name) !== 1
+                      ? 'border-amber-300 bg-amber-50 font-semibold text-amber-700 hover:bg-amber-100 dark:border-amber-700/60 dark:bg-amber-900/30 dark:text-amber-300'
+                      : 'border-gray-200 bg-gray-50 text-gray-500 hover:border-primary-300 hover:text-primary-600 dark:border-dark-700 dark:bg-dark-800 dark:text-dark-400'"
+                    :title="t('provider.settlementRateHint')"
+                    @click="startEditSettlement(g.entity_name)"
+                  >
+                    <span>{{ t('provider.settlementRateBadge', { rate: formatRate(settlementOf(g.entity_name)) }) }}</span>
+                    <Icon name="edit" size="xs" />
+                  </button>
+                  <button
+                    type="button"
+                    class="ml-1 text-xs"
+                    :class="matched(g).length ? 'text-primary-600 hover:underline dark:text-primary-400' : 'text-gray-400'"
+                    @click="toggleExpand(g.entity_name)"
+                  >
+                    {{ matched(g).length
+                      ? t('provider.groupAccounts', { n: matched(g).length })
+                      : t('provider.groupNoAccounts') }}
+                  </button>
+                </div>
+
+                <!-- 行内编辑结算倍率 -->
+                <div
+                  v-if="editingGroup === g.entity_name"
+                  class="mt-2 flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/50 px-2 py-1.5 dark:border-amber-800/50 dark:bg-amber-900/10"
                 >
-                  {{ matched(g).length
-                    ? t('provider.groupAccounts', { n: matched(g).length })
-                    : t('provider.groupNoAccounts') }}
-                </button>
+                  <span class="text-xs text-gray-600 dark:text-dark-300">{{ t('provider.settlementRate') }}</span>
+                  <input
+                    v-model="editingRate"
+                    type="number"
+                    step="any"
+                    min="0.0001"
+                    max="10000"
+                    class="input !w-20 !px-2 !py-0.5 text-xs"
+                    :disabled="savingGroup === g.entity_name"
+                    @keydown.enter.prevent="saveSettlement(g.entity_name)"
+                    @keydown.esc.prevent="cancelEditSettlement"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-primary !px-2 !py-0.5 text-xs"
+                    :disabled="savingGroup === g.entity_name"
+                    @click="saveSettlement(g.entity_name)"
+                  >{{ t('common.save') }}</button>
+                  <button
+                    v-if="settlementOf(g.entity_name) !== 1"
+                    type="button"
+                    class="btn btn-secondary !px-2 !py-0.5 text-xs"
+                    :disabled="savingGroup === g.entity_name"
+                    @click="resetSettlement(g.entity_name)"
+                  >{{ t('provider.resetSettlementRate') }}</button>
+                  <button
+                    type="button"
+                    class="text-xs text-gray-400 hover:text-gray-600 dark:hover:text-dark-200"
+                    :disabled="savingGroup === g.entity_name"
+                    @click="cancelEditSettlement"
+                  >{{ t('common.cancel') }}</button>
+                </div>
               </div>
             </div>
             <ul
@@ -102,10 +158,16 @@ import { useAppStore } from '@/stores/app'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import LoadingState from '@/components/common/LoadingState.vue'
+import Icon from '@/components/icons/Icon.vue'
 import ProviderProvisionDialog from '@/components/provider/ProviderProvisionDialog.vue'
 import { platformLabel } from '@/utils/plazaModel'
 import { formatRate, matchAccountsToGroup } from '@/utils/provisionModel'
 import type { GroupLinkedAccount, Provider, ProviderAccount, RateSnapshotItem, UpstreamConnection } from '@/types'
+
+interface DisplayGroup extends RateSnapshotItem {
+  /** 仅来自 key 映射 / 连接记录 / 结算配置但无公开倍率快照的分组：可查账号与配结算倍率，不可勾选自动建号 */
+  synthetic?: boolean
+}
 
 const props = defineProps<{
   show: boolean
@@ -125,6 +187,10 @@ const upstreamGroups = ref<RateSnapshotItem[]>([])
 const accounts = ref<ProviderAccount[]>([])
 const connections = ref<UpstreamConnection[]>([])
 const keyHitsByGroup = ref<Record<string, GroupLinkedAccount[]>>({})
+const settlementByGroup = ref<Record<string, number>>({})
+const editingGroup = ref<string | null>(null)
+const editingRate = ref('1')
+const savingGroup = ref<string | null>(null)
 const matchSource = ref('')
 const matchError = ref('')
 const selected = ref<Set<string>>(new Set())
@@ -133,8 +199,42 @@ const showProvision = ref(false)
 
 const PLATFORM_ORDER = ['anthropic', 'openai', 'gemini', 'antigravity']
 
+const displayGroups = computed<DisplayGroup[]>(() => {
+  const seen = new Set<string>()
+  const list: DisplayGroup[] = []
+  for (const g of upstreamGroups.value) {
+    seen.add(g.entity_name)
+    list.push({ ...g, synthetic: false })
+  }
+  const extraNames = new Set<string>([
+    ...Object.keys(keyHitsByGroup.value),
+    ...connections.value.map((c) => c.upstream_group).filter(Boolean),
+    ...Object.keys(settlementByGroup.value)
+  ])
+  let syntheticId = -1
+  for (const name of [...extraNames].sort((a, b) => a.localeCompare(b))) {
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    list.push({
+      id: syntheticId--,
+      scope: 'upstream',
+      provider_id: props.provider?.id || 0,
+      entity_type: 'group',
+      entity_id: name,
+      entity_name: name,
+      rate: 0,
+      platform: '',
+      first_seen_at: '',
+      last_seen_at: '',
+      deleted: false,
+      synthetic: true
+    })
+  }
+  return list
+})
+
 const groupedGroups = computed(() => {
-  const buckets = upstreamGroups.value.reduce<Record<string, RateSnapshotItem[]>>((acc, g) => {
+  const buckets = displayGroups.value.reduce<Record<string, DisplayGroup[]>>((acc, g) => {
     const key = g.platform || ''
     ;(acc[key] ||= []).push(g)
     return acc
@@ -186,23 +286,67 @@ function matched(g: RateSnapshotItem) {
   )
 }
 
-function canSelect(g: RateSnapshotItem): boolean {
-  return !g.deleted
+function canSelect(g: DisplayGroup): boolean {
+  return !g.deleted && !g.synthetic
 }
 
-function cardClass(g: RateSnapshotItem): string {
+function cardClass(g: DisplayGroup): string {
   if (g.deleted) return 'border-gray-200 opacity-50'
   return selected.value.has(g.entity_name)
     ? 'border-primary-300 bg-primary-50/40 dark:border-primary-800 dark:bg-primary-900/10'
     : 'border-gray-200'
 }
 
-function toggle(g: RateSnapshotItem) {
+function toggle(g: DisplayGroup) {
   if (!canSelect(g)) return
   const next = new Set(selected.value)
   if (next.has(g.entity_name)) next.delete(g.entity_name)
   else next.add(g.entity_name)
   selected.value = next
+}
+
+function settlementOf(groupName: string): number {
+  const v = settlementByGroup.value[groupName]
+  return v && v > 0 ? v : 1
+}
+
+function startEditSettlement(groupName: string) {
+  editingGroup.value = groupName
+  editingRate.value = formatRate(settlementOf(groupName))
+}
+
+function cancelEditSettlement() {
+  editingGroup.value = null
+}
+
+async function commitSettlement(groupName: string, rate: number) {
+  if (!props.provider) return
+  if (!Number.isFinite(rate) || rate <= 0 || rate > 10000) {
+    app.showError(t('provider.settlementRateInvalid'))
+    return
+  }
+  savingGroup.value = groupName
+  try {
+    const res = await providerApi.saveGroupSettlement(props.provider.id, groupName, rate)
+    const next = { ...settlementByGroup.value }
+    if (res.settlement_rate === 1) delete next[groupName]
+    else next[groupName] = res.settlement_rate
+    settlementByGroup.value = next
+    editingGroup.value = null
+    app.showSuccess(t('provider.settlementRateSaved', { group: groupName, rate: formatRate(res.settlement_rate) }))
+  } catch (e) {
+    app.showError(errorMessage(e))
+  } finally {
+    savingGroup.value = null
+  }
+}
+
+function saveSettlement(groupName: string) {
+  void commitSettlement(groupName, Number(editingRate.value))
+}
+
+function resetSettlement(groupName: string) {
+  void commitSettlement(groupName, 1)
 }
 
 function toggleExpand(name: string) {
@@ -227,20 +371,37 @@ async function load() {
   accounts.value = []
   connections.value = []
   keyHitsByGroup.value = {}
+  settlementByGroup.value = {}
+  editingGroup.value = null
   matchSource.value = ''
   matchError.value = ''
   try {
-    const [rates, accs, conns, grouped] = await Promise.allSettled([
+    const [rates, accs, conns, grouped, settlements] = await Promise.allSettled([
       rateApi.current({ scope: 'upstream', provider_id: props.provider.id }),
       providerApi.accounts(props.provider.id),
       provisionApi.list(),
-      providerApi.groupAccounts(props.provider.id)
+      providerApi.groupAccounts(props.provider.id),
+      providerApi.groupSettlements(props.provider.id)
     ])
+    const settleMap: Record<string, number> = {}
     if (rates.status === 'fulfilled') {
       upstreamGroups.value = rates.value.items || []
+      for (const item of upstreamGroups.value) {
+        if (item.settlement_rate && item.settlement_rate > 0 && item.settlement_rate !== 1) {
+          settleMap[item.entity_name] = item.settlement_rate
+        }
+      }
     } else {
       app.showError(errorMessage(rates.reason))
     }
+    if (settlements.status === 'fulfilled') {
+      for (const item of settlements.value.items || []) {
+        if (item.settlement_rate > 0 && item.settlement_rate !== 1) {
+          settleMap[item.group_name] = item.settlement_rate
+        }
+      }
+    }
+    settlementByGroup.value = settleMap
     if (accs.status === 'fulfilled') {
       accounts.value = accs.value.items || []
     }
@@ -269,6 +430,7 @@ watch(
     if (!show) {
       selected.value = new Set()
       expanded.value = null
+      editingGroup.value = null
       showProvision.value = false
       return
     }

@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"context"
 	"strconv"
+	"strings"
 
 	"sub2api-account-monitor/internal/pkg/response"
 	"sub2api-account-monitor/internal/repository"
@@ -10,15 +12,23 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+type settlementRateReader interface {
+	GroupSettlementRates(ctx context.Context, providerID *int64) (map[int64]map[string]float64, error)
+}
+
 // RateHandler 倍率快照处理器（历史 + 当前列表）。
 type RateHandler struct {
-	rateSvc *service.RateService
+	rateSvc     *service.RateService
+	settlements settlementRateReader
 }
 
 // NewRateHandler 创建 RateHandler。
 func NewRateHandler(rateSvc *service.RateService) *RateHandler {
 	return &RateHandler{rateSvc: rateSvc}
 }
+
+// SetSettlementReader 注入上游分组结算倍率读取器（未注入时默认均为 1）。
+func (h *RateHandler) SetSettlementReader(r settlementRateReader) { h.settlements = r }
 
 // snapshotToH 快照行 → JSON（old_rate 由 prev_rate 提供，兼容旧前端字段名）。
 func snapshotToH(it *repository.RateSnapshot) gin.H {
@@ -99,9 +109,32 @@ func (h *RateHandler) Current(c *gin.Context) {
 		response.InternalError(c, "查询失败: "+err.Error())
 		return
 	}
+	var settlementMap map[int64]map[string]float64
+	if scope == "upstream" && h.settlements != nil {
+		settlementMap, _ = h.settlements.GroupSettlementRates(c.Request.Context(), providerID)
+	}
 	out := make([]gin.H, 0, len(items))
 	for _, it := range items {
-		out = append(out, snapshotToH(it))
+		row := snapshotToH(it)
+		if scope == "upstream" && it.EntityType == "group" {
+			row["settlement_rate"] = resolveGroupSettlementRate(settlementMap, it)
+		}
+		out = append(out, row)
 	}
 	response.Success(c, gin.H{"items": out, "total": len(out)})
+}
+
+func resolveGroupSettlementRate(settlementMap map[int64]map[string]float64, it *repository.RateSnapshot) float64 {
+	if it == nil {
+		return 1
+	}
+	if byGroup := settlementMap[it.ProviderID]; byGroup != nil {
+		if v, ok := byGroup[strings.TrimSpace(it.Name)]; ok && v > 0 {
+			return v
+		}
+		if v, ok := byGroup[strings.TrimSpace(it.EntityID)]; ok && v > 0 {
+			return v
+		}
+	}
+	return 1
 }

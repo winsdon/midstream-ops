@@ -41,6 +41,8 @@ func TestRefreshAllRouteCoexistsWithIDRoutes(t *testing.T) {
 		{"手动录入余额", http.MethodPut, "/api/v1/providers/1/balance"},
 		{"余额历史", http.MethodGet, "/api/v1/providers/1/balance/history"},
 		{"分组账号", http.MethodGet, "/api/v1/providers/1/group-accounts"},
+		{"查询分组结算倍率", http.MethodGet, "/api/v1/providers/1/group-settlements"},
+		{"保存分组结算倍率", http.MethodPut, "/api/v1/providers/1/group-settlements"},
 	}
 
 	for _, c := range cases {

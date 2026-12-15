@@ -599,6 +599,16 @@ func (s *CostSyncService) KeyCosts(ctx context.Context, providerID int64, startD
 	return s.costRepo.KeyCosts(ctx, providerID, startDate, endDate)
 }
 
+// GroupSettlements 返回某供应商已配置的分组结算倍率列表。
+func (s *CostSyncService) GroupSettlements(ctx context.Context, providerID int64) ([]repository.GroupSettlement, error) {
+	return s.costRepo.ProviderGroupSettlements(ctx, providerID)
+}
+
+// SetGroupSettlementRate 设置某供应商某上游分组的结算倍率（1 表示回归默认）。
+func (s *CostSyncService) SetGroupSettlementRate(ctx context.Context, providerID int64, groupName string, rate float64) error {
+	return s.costRepo.SetGroupSettlementRate(ctx, providerID, groupName, rate)
+}
+
 // SyncStates 返回全部供应商的成本同步状态（供应商列表挂 cost_last_error 用）。
 func (s *CostSyncService) SyncStates(ctx context.Context) (map[int64]repository.CostSyncState, error) {
 	if s == nil || s.costRepo == nil {

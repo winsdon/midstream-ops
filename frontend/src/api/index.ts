@@ -25,6 +25,7 @@ import type {
   ScanItem,
   URLGroupItem,
   GroupAccountsResult,
+  GroupSettlementItem,
   ProviderLink,
   ImportItem,
   SelfInfo,
@@ -170,6 +171,19 @@ export const providerApi = {
   /** 按成本明细同一套 key 指纹，归集每个上游分组对应的本站账号 */
   groupAccounts: (id: number) =>
     unwrap<GroupAccountsResult>(http.get<ApiResponse<GroupAccountsResult>>(`/providers/${id}/group-accounts`)),
+  /** 该供应商各上游分组已配置的跑付结算倍率 */
+  groupSettlements: (id: number) =>
+    unwrap<{ items: GroupSettlementItem[]; total: number }>(
+      http.get<ApiResponse<{ items: GroupSettlementItem[]; total: number }>>(`/providers/${id}/group-settlements`)
+    ),
+  /** 设置或重置（传 1）某上游分组的跑付结算倍率 */
+  saveGroupSettlement: (id: number, groupName: string, settlementRate: number) =>
+    unwrap<{ group_name: string; settlement_rate: number }>(
+      http.put<ApiResponse<{ group_name: string; settlement_rate: number }>>(`/providers/${id}/group-settlements`, {
+        group_name: groupName,
+        settlement_rate: settlementRate
+      })
+    ),
   refreshBalance: (id: number) => unwrap<Provider>(http.post<ApiResponse<Provider>>(`/providers/${id}/balance/refresh`)),
   // 一键刷新全部上游站点；后端并发受限，登录冷却中的站点跳过。
   // 单独放宽超时：N 个站点分批采集，总耗时远超默认 120s，超时会让前端误报失败而后端仍在跑。

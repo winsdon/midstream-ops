@@ -122,3 +122,135 @@ func TestCostAggregatesGuardNonPositiveRate(t *testing.T) {
 		t.Errorf("倍率为 0 时实扣 = %v, want 100（按 1 兜底，不能抹成 0）", got)
 	}
 }
+
+// 跑付结算场景：上游站后台分组倍率为 1:1，线下约定分组结算倍率（如 awsb-all-DK 为 3），
+// 实扣在查询时按 actual_cost × settlement_rate × recharge_rate 叠乘，官价对照不乘结算倍率，自营站仍为 0。
+func TestGroupSettlementRateMultipliesActualCost(t *testing.T) {
+	costRepo, _, providerRepo := newCostTestDB(t)
+	ctx := context.Background()
+	connRepo := &ConnectionRepo{db: costRepo.db}
+
+	postPaid := mustRatedSite(t, providerRepo, "k", 0.5, false)
+	selfRun := mustRatedSite(t, providerRepo, "self-k", 1, true)
+
+	acctDK := int64(501)   // 通过 upstream_key_map.group_name 命中 awsb-all-DK（结算倍率 3）
+	acctConn := int64(502) // key_map 无 group_name，通过 upstream_connections 回退命中（结算倍率 3）
+	acct1x := int64(503)   // 普通分组 default（未配置结算倍率，默认 1）
+	acctSelf := int64(504) // 自营站（即使配了结算倍率仍恒 0）
+
+	if err := costRepo.UpsertMappings(ctx, []UpstreamKeyMapping{
+		{ProviderID: postPaid.ID, UpstreamKeyID: 11, AccountID: &acctDK, AccountName: "【k】awsb-all-DK-1", GroupName: "awsb-all-DK", KeyFingerprint: "fp-11"},
+		{ProviderID: postPaid.ID, UpstreamKeyID: 12, AccountID: &acctConn, AccountName: "【k】conn-fallback-1", GroupName: "", KeyFingerprint: "fp-12"},
+		{ProviderID: postPaid.ID, UpstreamKeyID: 13, AccountID: &acct1x, AccountName: "【k】default-1", GroupName: "default", KeyFingerprint: "fp-13"},
+		{ProviderID: selfRun.ID, UpstreamKeyID: 21, AccountID: &acctSelf, AccountName: "【self-k】awsb-all-DK-1", GroupName: "awsb-all-DK", KeyFingerprint: "fp-21"},
+	}); err != nil {
+		t.Fatalf("写入 key 映射失败: %v", err)
+	}
+
+	// 同一账号/分组存在多条 active 对接记录时，回退子查询必须 LIMIT 1，不能扇出翻倍。
+	for _, op := range []string{"op-conn-1", "op-conn-2"} {
+		if _, err := connRepo.BindExisting(ctx, ConnectionParams{
+			ProviderID: postPaid.ID, UpstreamGroup: "awsb-all-DK", OperationID: op,
+		}, 12, "key-12", acctConn, "【k】conn-fallback-1"); err != nil {
+			t.Fatalf("写入连接失败: %v", err)
+		}
+	}
+
+	if err := costRepo.UpsertCosts(ctx, []UpstreamKeyCost{
+		{ProviderID: postPaid.ID, UpstreamKeyID: 11, KeyName: "dk-key", AccountID: &acctDK, UsageDate: "2026-12-15", ActualCost: 100, OfficialCost: 100, Requests: 10},
+		{ProviderID: postPaid.ID, UpstreamKeyID: 12, KeyName: "conn-key", AccountID: &acctConn, UsageDate: "2026-12-15", ActualCost: 40, OfficialCost: 40, Requests: 4},
+		{ProviderID: postPaid.ID, UpstreamKeyID: 13, KeyName: "def-key", AccountID: &acct1x, UsageDate: "2026-12-15", ActualCost: 20, OfficialCost: 20, Requests: 2},
+		{ProviderID: selfRun.ID, UpstreamKeyID: 21, KeyName: "self-key", AccountID: &acctSelf, UsageDate: "2026-12-15", ActualCost: 80, OfficialCost: 80, Requests: 8},
+	}); err != nil {
+		t.Fatalf("写入成本失败: %v", err)
+	}
+
+	if err := costRepo.SetGroupSettlementRate(ctx, postPaid.ID, " awsb-all-DK ", 3); err != nil {
+		t.Fatalf("设置结算倍率失败: %v", err)
+	}
+	if err := costRepo.SetGroupSettlementRate(ctx, selfRun.ID, "awsb-all-DK", 3); err != nil {
+		t.Fatalf("设置自营站结算倍率失败: %v", err)
+	}
+
+	const eps = 1e-6
+	near := func(got, want float64) bool { return got-want < eps && want-got < eps }
+
+	byAcct, err := costRepo.CostByAccount(ctx, "2026-12-01", "2026-12-31")
+	if err != nil {
+		t.Fatalf("CostByAccount 失败: %v", err)
+	}
+	// acctDK: 100 × 3 (settlement) × 0.5 (recharge) = 150；官价 100 × 0.5 = 50
+	if !near(byAcct[acctDK].ActualCost, 150) || !near(byAcct[acctDK].OfficialCost, 50) {
+		t.Fatalf("acctDK = %+v, want actual=150 official=50", byAcct[acctDK])
+	}
+	// acctConn: 40 × 3 × 0.5 = 60（两条连接不翻倍）
+	if !near(byAcct[acctConn].ActualCost, 60) {
+		t.Fatalf("acctConn = %+v, want actual=60", byAcct[acctConn])
+	}
+	// acct1x: 20 × 1 × 0.5 = 10
+	if !near(byAcct[acct1x].ActualCost, 10) {
+		t.Fatalf("acct1x = %+v, want actual=10", byAcct[acct1x])
+	}
+	// 自营站恒 0
+	if byAcct[acctSelf].ActualCost != 0 {
+		t.Fatalf("acctSelf = %+v, want actual=0", byAcct[acctSelf])
+	}
+
+	// CostByProvider / CostByDay / KeyCosts 四处口径必须严格一致：150 + 60 + 10 = 220
+	byProv, err := costRepo.CostByProvider(ctx, "2026-12-01", "2026-12-31")
+	if err != nil {
+		t.Fatalf("CostByProvider 失败: %v", err)
+	}
+	if !near(byProv[postPaid.ID].ActualCost, 220) || !near(byProv[postPaid.ID].OfficialCost, 80) {
+		t.Fatalf("byProv[postPaid] = %+v, want actual=220 official=80", byProv[postPaid.ID])
+	}
+
+	byDay, err := costRepo.CostByDay(ctx, "2026-12-01", "2026-12-31")
+	if err != nil {
+		t.Fatalf("CostByDay 失败: %v", err)
+	}
+	if !near(byDay["2026-12-15"].ActualCost, 220) {
+		t.Fatalf("byDay = %+v, want actual=220", byDay["2026-12-15"])
+	}
+
+	keys, err := costRepo.KeyCosts(ctx, postPaid.ID, "2026-12-01", "2026-12-31")
+	if err != nil {
+		t.Fatalf("KeyCosts 失败: %v", err)
+	}
+	var keySum float64
+	for _, k := range keys {
+		keySum += k.ActualCost
+		if k.UpstreamKeyID == 11 && (k.GroupName != "awsb-all-DK" || !near(k.SettlementRate, 3)) {
+			t.Fatalf("key 11 分组/结算倍率错误: %+v", k)
+		}
+	}
+	if !near(keySum, 220) {
+		t.Fatalf("KeyCosts 合计 = %v, want 220", keySum)
+	}
+
+	// 手工把库里结算倍率改坏为 0：按 1 兜底，不能把成本抹成 0
+	if _, err := costRepo.db.ExecContext(ctx,
+		`UPDATE upstream_group_settlements SET settlement_rate = 0 WHERE provider_id = ? AND group_name = 'awsb-all-DK'`,
+		postPaid.ID); err != nil {
+		t.Fatalf("改坏结算倍率失败: %v", err)
+	}
+	byAcct, err = costRepo.CostByAccount(ctx, "2026-12-01", "2026-12-31")
+	if err != nil {
+		t.Fatalf("CostByAccount 失败: %v", err)
+	}
+	if !near(byAcct[acctDK].ActualCost, 50) {
+		t.Fatalf("结算倍率为 0 时实扣 = %v, want 50（100 × 1 × 0.5）", byAcct[acctDK].ActualCost)
+	}
+
+	// 重置为 1 应清理覆盖记录
+	if err := costRepo.SetGroupSettlementRate(ctx, postPaid.ID, "awsb-all-DK", 1); err != nil {
+		t.Fatalf("重置结算倍率失败: %v", err)
+	}
+	list, err := costRepo.ProviderGroupSettlements(ctx, postPaid.ID)
+	if err != nil {
+		t.Fatalf("ProviderGroupSettlements 失败: %v", err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("重置为 1 后应无覆盖记录, got %+v", list)
+	}
+}

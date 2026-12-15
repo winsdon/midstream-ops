@@ -518,12 +518,20 @@ export interface OperatingCost {
   created_at: string
 }
 
+export interface GroupSettlementItem {
+  group_name: string
+  settlement_rate: number
+  updated_at: string
+}
+
 export interface KeyCostRow {
   upstream_key_id: number
   key_name: string
+  group_name?: string
   account_id?: number | null
   account_name: string
   rate_multiplier?: number | null
+  settlement_rate?: number
   actual_cost: number
   official_cost: number
   matched: boolean
@@ -559,6 +567,8 @@ export interface RateSnapshotItem {
   entity_id: string
   entity_name: string
   rate: number
+  /** 上游分组线下结算倍率（跑付结算覆盖，默认 1） */
+  settlement_rate?: number
   /** 分组所属平台（anthropic|openai|gemini|...）；空串表示上游未提供，前端归「未分类」 */
   platform: string
   prev_rate?: number | null

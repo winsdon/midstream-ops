@@ -203,6 +203,8 @@ func NewRouter(cfg *config.Config, authSvc *service.AuthService, h *Handlers) *g
 				auth.POST("/providers/import", h.Provider.Import)
 				auth.GET("/providers/:id/accounts", h.Provider.Accounts)
 				auth.GET("/providers/:id/group-accounts", h.Provider.GroupAccounts)
+				auth.GET("/providers/:id/group-settlements", h.Provider.ListGroupSettlements)
+				auth.PUT("/providers/:id/group-settlements", h.Provider.SaveGroupSettlement)
 				auth.GET("/providers/:id/links", h.Provider.ListLinks)
 				auth.PUT("/providers/:id/links", h.Provider.SaveLinks)
 				auth.POST("/providers/balance/refresh-all", h.Provider.RefreshAllBalance)

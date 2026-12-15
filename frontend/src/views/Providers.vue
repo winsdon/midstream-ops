@@ -718,12 +718,24 @@
             </thead>
             <tbody>
               <tr v-for="k in costItems" :key="k.upstream_key_id">
-                <td>{{ k.key_name || '#' + k.upstream_key_id }}</td>
+                <td>
+                  <div>{{ k.key_name || '#' + k.upstream_key_id }}</div>
+                  <div v-if="k.group_name" class="text-xs text-gray-400 dark:text-dark-400">{{ k.group_name }}</div>
+                </td>
                 <td>
                   <span v-if="k.matched" class="text-gray-700 dark:text-dark-300">{{ k.account_name || '#' + k.account_id }}</span>
                   <span v-else class="text-xs text-amber-600 dark:text-amber-400" :title="t('cost.keyUnmatchedHint')">{{ t('cost.keyUnmatched') }}</span>
                 </td>
-                <td class="text-xs">{{ k.rate_multiplier !== null && k.rate_multiplier !== undefined ? '×' + k.rate_multiplier : '-' }}</td>
+                <td class="text-xs">
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span>{{ k.rate_multiplier !== null && k.rate_multiplier !== undefined ? '×' + formatRate(k.rate_multiplier) : '-' }}</span>
+                    <span
+                      v-if="k.settlement_rate && k.settlement_rate !== 1"
+                      class="inline-block rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-semibold text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+                      :title="t('cost.settlementRateTooltip', { group: k.group_name || '-', rate: formatRate(k.settlement_rate) })"
+                    >{{ t('cost.settlementRateBadge', { rate: formatRate(k.settlement_rate) }) }}</span>
+                  </div>
+                </td>
                 <td class="text-right font-semibold">{{ fmtMoney(k.revenue) }}</td>
                 <td class="text-right">{{ fmtMoney(k.actual_cost) }}</td>
                 <!-- 颜色放在 span 上：.table td 的全局文字色会盖过 td 自身的颜色类 -->
@@ -872,6 +884,7 @@ import { ALL_NOTIFY_CHANNELS } from '@/utils/notifyChannels'
 import { providerApi, settingsApi, type KeyCostsResult, type ProviderPayload, type RefreshAllFailure, type TestConnectionPayload } from '@/api'
 import { errorMessage } from '@/api/client'
 import { fmtDateTime, fmtDurationMs, fmtMoney, fmtNum, moneyClass, todayStr } from '@/utils/format'
+import { formatRate } from '@/utils/provisionModel'
 import { useAppStore } from '@/stores/app'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'

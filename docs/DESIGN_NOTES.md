@@ -60,16 +60,17 @@
 
 上游实扣**以各供应商自己的计价单位入库**：有的站按人民币计价，有的按 U（点数）计价。而收益恒为人民币。两者直接相减就是混算币种，利润会离谱到符号翻转。
 
-因此所有成本聚合 SQL 都必须乘上 `providers.recharge_rate` 折成 CNY：
+因此所有成本聚合 SQL 都必须乘上上游分组结算倍率（`upstream_group_settlements.settlement_rate`，默认 1）与站点充值倍率（`providers.recharge_rate`，默认 1）折成 CNY：
 
 ```
-实扣_CNY = actual_cost × recharge_rate      -- 自营站先置 0，倍率不参与
-官价_CNY = official_cost × recharge_rate    -- 对照口径同样要折，否则与实扣不同轴
+实扣_CNY = actual_cost × settlement_rate × recharge_rate  -- 自营站先置 0，倍率不参与
+官价_CNY = official_cost × recharge_rate                  -- 对照口径仅折币种，不乘结算倍率
 ```
 
+- **`settlement_rate`（上游分组结算倍率，按「供应商 × 上游分组」配置）**：部分上游采用**跑付结算**（先跑量、后线下结算），上游后台分组倍率常维持 `1:1`，未体现真实结算价。在供应商「分组」弹窗或「分组倍率」页为对应上游分组配置结算倍率（如 `3`）后，查询时实时叠乘，对历史与今日账单立即生效；供应商卡片上的原始余额/今日消费与充值对账保持上游面板原口径以便核对。
 - **`recharge_rate` 的语义是「1 个上游计价单位折合多少人民币」**，即上游原值 × rate = CNY。上游若是「1 元充 10 U」，倍率填 **0.1**（而非 10）。人民币计价的站填 1。
-- 折算表达式集中在 `upstream_cost_repo.go` 的 `actualCostExpr` / `officialCostExpr`，`CostByAccount` / `CostByDay` / `CostByProvider` / `KeyCosts` 四处共用，**新增聚合必须复用，不要另写裸 SUM**。
-- 倍率被写成 0 或负数时按 1 兜底 —— 否则成本会被抹成 0，凭空做高利润。`Create` / `Update` 已做入口兜底，SQL 层再兜一次防手工改库。
+- 折算表达式集中在 `upstream_cost_repo.go` 的 `canonicalCostsSQL` / `actualCostExpr` / `officialCostExpr`，`CostByAccount` / `CostByDay` / `CostByProvider` / `KeyCosts` 四处共用，**新增聚合必须复用，不要另写裸 SUM**。
+- 两个倍率被写成 0 或负数时均按 1 兜底 —— 否则成本会被抹成 0，凭空做高利润。入口已做正数校验，SQL 层再兜一次防手工改库。
 - 回归由 `repository/cost_currency_test.go` 锁定。
 
 ## 自营站与运营成本
