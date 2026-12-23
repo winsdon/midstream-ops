@@ -890,8 +890,11 @@ export default {
       selectAll: '全选',
       selectNone: '全不选',
       noGroups: '暂无可选分组',
+      mockTitle: '模拟数据',
+      mockDesc: '打开后状态图使用模拟数据（约 90% 正常、10% 延迟），不读取真实流量；分组、倍率与勾选范围仍是真实的。关闭即恢复真实数据。',
+      mockOnWarning: '模拟数据已打开：保存后，定时推送与「立即推送测试」发到群里的状态都不是真实流量，图上没有任何标记。',
       previewTitle: '状态图预览',
-      previewDesc: '按当前分组与窗口实时渲染，图片来自后端同一套渲染逻辑。',
+      previewDesc: '按当前分组、窗口与模拟数据开关实时渲染，图片来自后端同一套渲染逻辑。',
       preview: '生成预览',
       previewAlt: '渠道状态图预览',
       previewCaption: '渠道状态图预览',
@@ -908,6 +911,7 @@ export default {
       lastPushNever: '暂无推送记录',
       lastPushAt: '时间：{time}',
       lastPushSummary: '成功 {sent} 个，失败 {failed} 个',
+      lastPushMock: '模拟数据',
       lastPushError: '整体错误',
       lastPushResults: '各目标结果'
     }

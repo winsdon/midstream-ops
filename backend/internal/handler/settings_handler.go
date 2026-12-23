@@ -327,12 +327,12 @@ func (h *SettingsHandler) SaveStatusPush(c *gin.Context) {
 	response.Success(c, st)
 }
 
-// PreviewStatusPush GET /settings/status-push/preview?window_minutes=&included_group_ids=
+// PreviewStatusPush GET /settings/status-push/preview?window_minutes=&included_group_ids=&mock_data=
 //
 // 直接输出 image/png 而不是 JSON envelope：前端把它塞进 <img> / createObjectURL，
 // 包一层 base64 会白白多 33% 体积和一次解码。
 //
-// 两个可选参数用于「预览还没保存的改动」：运营把窗口从 90 改成 180 后点预览，
+// 三个可选参数用于「预览还没保存的改动」：运营把窗口从 90 改成 180 后点预览，
 // 看到的必须是他刚选的窗口 —— 只按已保存设置渲染会让人以为改的没生效。
 // 参数缺省或非法时回落到已保存的设置。
 func (h *SettingsHandler) PreviewStatusPush(c *gin.Context) {
@@ -363,6 +363,10 @@ func (h *SettingsHandler) PreviewStatusPush(c *gin.Context) {
 			}
 		}
 		override.IncludedGroupIDs = &ids
+	}
+	// 模拟数据开关同理：表单里刚拨的开关，预览要立刻反映。非法值按「没传」处理。
+	if v, err := strconv.ParseBool(c.Query("mock_data")); err == nil {
+		override.MockData = &v
 	}
 
 	png, err := h.statusPush.Preview(ctx, override)

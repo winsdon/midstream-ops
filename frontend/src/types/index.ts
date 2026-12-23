@@ -286,6 +286,8 @@ export interface StatusPushSettings {
   footer_ok: string
   /** 有异常时的底部文案 */
   footer_degraded: string
+  /** 模拟数据开关：打开后状态用后端生成的模拟值（约 90% 正常、10% 延迟），分组仍是真实的 */
+  mock_data: boolean
 }
 
 /** 可推送的分组选项；后端已按 sort_order 排好，前端不再重排 */
@@ -310,6 +312,8 @@ export interface StatusPushLastPush {
   sent: number
   failed: number
   results?: StatusPushResultItem[] | null
+  /** 这次推送用的是否为模拟数据 */
+  mock?: boolean
 }
 
 /** GET /settings/status-push 的响应：设置本体 + 渲染/推送所需的派生信息 */

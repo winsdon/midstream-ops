@@ -64,6 +64,19 @@ type StatusPushSettings struct {
 	// 为空时用默认文案。
 	FooterOK       string `json:"footer_ok"`
 	FooterDegraded string `json:"footer_degraded"`
+	// MockData 打开后状态数据改用本地生成的模拟值（约 90% 正常、10% 延迟），
+	// 不再查真实流量；分组、倍率、勾选范围仍是真实的。默认关闭，老配置没有
+	// 这个字段时读出来也是关闭。生成规则见 status_mock.go。
+	MockData bool `json:"mock_data"`
+}
+
+// caption 图片下方的说明：mock 模式下不带真实数据的口径描述。
+func (s StatusPushSettings) caption(cardCount int) string {
+	window := time.Duration(s.WindowMinutes) * time.Minute
+	if s.MockData {
+		return statusPushMockCaption(s.Title, cardCount, window)
+	}
+	return statusPushCaption(s.Title, cardCount, window, DefaultIgnoredStatusCodes)
 }
 
 // 底部文案默认值。「今日全程未中断」是对客户的承诺，只在所选分组窗口内全部
@@ -302,6 +315,9 @@ type StatusPushResult struct {
 	Failed  int                    `json:"failed"`
 	Groups  int                    `json:"groups"`
 	Results []StatusPushChatResult `json:"results,omitempty"`
+	// Mock 这次推送用的是否为模拟数据。开关可以随时切，设置页要能回答
+	// 「群里上一张图到底是真数据还是 mock」。
+	Mock bool `json:"mock,omitempty"`
 }
 
 // StatusPushService 渠道状态图的定时推送。
@@ -431,6 +447,7 @@ func (s *StatusPushService) runScheduled() {
 type StatusPushPreviewOverride struct {
 	WindowMinutes    *int
 	IncludedGroupIDs *[]int64
+	MockData         *bool
 }
 
 // Preview 用给定设置渲染一张图，不发送。
@@ -448,6 +465,9 @@ func (s *StatusPushService) Preview(ctx context.Context, override StatusPushPrev
 	}
 	if override.IncludedGroupIDs != nil {
 		st.IncludedGroupIDs = *override.IncludedGroupIDs
+	}
+	if override.MockData != nil {
+		st.MockData = *override.MockData
 	}
 	out, err := s.buildBoard(ctx, st)
 	if err != nil {
@@ -497,7 +517,11 @@ func (s *StatusPushService) PublicGroups(ctx context.Context) ([]repository.PGGr
 
 // push 执行一次完整推送并记录结果。
 func (s *StatusPushService) push(ctx context.Context, st StatusPushSettings, source string) StatusPushResult {
-	res := StatusPushResult{At: time.Now().In(s.cfg.Location).Format(time.RFC3339)}
+	res := StatusPushResult{At: time.Now().In(s.cfg.Location).Format(time.RFC3339), Mock: st.MockData}
+	if st.MockData {
+		// 日志里必须分得清：排查「群里的图和后台对不上」时，第一件事就是确认这个开关。
+		source += "（mock 数据）"
+	}
 
 	// 【先做本地配置校验，再去查库】两处配置缺失是最常见的失败原因，也是唯一
 	// 「一看就能改」的原因。放在取数之前有两个好处：不白跑一次远端 percentile_cont，
@@ -545,8 +569,7 @@ func (s *StatusPushService) push(ctx context.Context, st StatusPushSettings, sou
 
 	// caption 里带上「图不全」的实情：图上的说明行可能被小屏缩略图盖住，
 	// 而消息正文是必然可见的那一面。caption 有 1024 字符，放得下。
-	caption := statusPushFooterIcon + out.footer + "\n" +
-		statusPushCaption(st.Title, len(board.Cards), time.Duration(st.WindowMinutes)*time.Minute, DefaultIgnoredStatusCodes)
+	caption := statusPushFooterIcon + out.footer + "\n" + st.caption(len(board.Cards))
 	if out.truncated {
 		caption += fmt.Sprintf("\n（所选渠道共 %d 个，图仅显示请求量最大的前 %d 个）", out.total, statusPushMaxCards)
 	}
@@ -601,9 +624,9 @@ func (s *StatusPushService) buildBoard(ctx context.Context, st StatusPushSetting
 	if err != nil {
 		return statusPushBoard{}, fmt.Errorf("读取分组失败: %w", err)
 	}
-	points, err := s.pg.GroupStatusTimeline(ctx, since, window/statusBlockCount, DefaultIgnoredStatusCodes)
+	points, err := s.timeline(ctx, st, groups, since, window)
 	if err != nil {
-		return statusPushBoard{}, fmt.Errorf("读取分组状态时间线失败: %w", err)
+		return statusPushBoard{}, err
 	}
 
 	board := buildStatusBoard(groups, points, st.includes(), now, window)
@@ -634,6 +657,27 @@ func (s *StatusPushService) buildBoard(ctx context.Context, st StatusPushSetting
 	footer := st.footer(boardHealthy(board.Cards))
 	board.Note = imageFooter(footer)
 	return statusPushBoard{board: board, total: total, truncated: truncated, footer: footer}, nil
+}
+
+// timeline 取窗口内各分组的状态时间线：mock 打开时本地生成，否则查远端库。
+//
+// 这是 mock 与真实数据唯一的分叉点。分组列表在两种模式下都来自远端库
+// （「分组真实」），mock 只为推送范围内的公开分组造点。
+func (s *StatusPushService) timeline(
+	ctx context.Context,
+	st StatusPushSettings,
+	groups []repository.PGGroup,
+	since time.Time,
+	window time.Duration,
+) ([]repository.GroupStatusTimelinePoint, error) {
+	if st.MockData {
+		return mockStatusTimeline(publicStatusGroups(groups, st.includes()), since, window), nil
+	}
+	points, err := s.pg.GroupStatusTimeline(ctx, since, window/statusBlockCount, DefaultIgnoredStatusCodes)
+	if err != nil {
+		return nil, fmt.Errorf("读取分组状态时间线失败: %w", err)
+	}
+	return points, nil
 }
 
 // statusPushMaxCards 单图的卡片数上限。

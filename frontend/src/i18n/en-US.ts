@@ -891,8 +891,11 @@ export default {
       selectAll: 'Select all',
       selectNone: 'Clear',
       noGroups: 'No groups available',
+      mockTitle: 'Mock Data',
+      mockDesc: 'While on, the status image uses mock data (about 90% normal, 10% delayed) instead of real traffic; groups, rates and the selection stay real. Turn it off to return to real data.',
+      mockOnWarning: 'Mock data is on: once saved, scheduled pushes and "Send Test Push" send statuses that are not real traffic, with no marker on the image.',
       previewTitle: 'Status Image Preview',
-      previewDesc: 'Rendered live with the current window, using the same renderer as the pushes.',
+      previewDesc: 'Rendered live with the current groups, window and mock switch, using the same renderer as the pushes.',
       preview: 'Generate Preview',
       previewAlt: 'Channel status image preview',
       previewCaption: 'Channel status image preview',
@@ -909,6 +912,7 @@ export default {
       lastPushNever: 'No push recorded yet',
       lastPushAt: 'Time: {time}',
       lastPushSummary: '{sent} succeeded, {failed} failed',
+      lastPushMock: 'Mock data',
       lastPushError: 'Overall error',
       lastPushResults: 'Per-target results'
     }

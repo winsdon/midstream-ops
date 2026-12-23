@@ -383,16 +383,21 @@ export const settingsApi = {
   // 预览接口直接吐 image/png，没有 {code,message,data} envelope，因此不走 unwrap；
   // Authorization 由 client.ts 的请求拦截器加在同一个 http 实例上。
   //
-  // windowMinutes / includedGroupIds 传的是**表单当前值**（可能还没保存）：
+  // windowMinutes / includedGroupIds / mockData 传的是**表单当前值**（可能还没保存）：
   // 改了窗口不保存就点预览，看到的必须是刚选的那个窗口，否则会被当成「改了没生效」。
-  statusPushPreview: async (params?: { windowMinutes?: number; includedGroupIds?: number[] }): Promise<Blob> => {
+  statusPushPreview: async (params?: {
+    windowMinutes?: number
+    includedGroupIds?: number[]
+    mockData?: boolean
+  }): Promise<Blob> => {
     const resp = await http.get<Blob>('/settings/status-push/preview', {
       responseType: 'blob',
       params: {
         window_minutes: params?.windowMinutes,
         // 空数组要传成空串（「本次一个分组都不选」），不能省成 undefined，
         // 否则后端会回落到已保存的勾选集，预览与表单又不一致
-        included_group_ids: params?.includedGroupIds?.join(',')
+        included_group_ids: params?.includedGroupIds?.join(','),
+        mock_data: params?.mockData
       }
     })
     return resp.data

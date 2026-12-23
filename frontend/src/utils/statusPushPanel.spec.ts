@@ -48,5 +48,13 @@ describe('StatusPushPanel 保存守卫', () => {
     const body = previewBody.slice(0, previewBody.indexOf('\n}'))
     expect(body).toContain('windowMinutes')
     expect(body).toContain('includedGroupIds')
+    // 模拟数据开关同理：刚拨的开关不保存就点预览，看到的必须是拨完之后的图
+    expect(body).toContain('mockData: settings.value.mock_data')
+  })
+
+  it('保存时提交模拟数据开关（漏传会被后端当成「保持原值」，开关永远拨不动）', () => {
+    const payloadBody = panelSource.slice(panelSource.indexOf('function buildPayload()'))
+    const body = payloadBody.slice(0, payloadBody.indexOf('\n}'))
+    expect(body).toContain('mock_data: settings.value.mock_data')
   })
 })

@@ -119,6 +119,24 @@
         </div>
       </div>
 
+      <!-- 模拟数据开关：不跟随「定时推送」隐藏 —— 预览与立即推送在定时关闭时同样受它影响 -->
+      <div class="card p-5">
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <p class="font-medium text-gray-900 dark:text-white">{{ t('settings.statusPush.mockTitle') }}</p>
+            <p class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">{{ t('settings.statusPush.mockDesc') }}</p>
+          </div>
+          <ToggleSwitch v-model="settings.mock_data" />
+        </div>
+        <p
+          v-if="settings.mock_data"
+          class="mt-3 flex items-start gap-1.5 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+        >
+          <Icon name="infoCircle" size="sm" class="mt-px flex-shrink-0" />
+          <span>{{ t('settings.statusPush.mockOnWarning') }}</span>
+        </p>
+      </div>
+
       <!-- 状态图预览 -->
       <div class="card p-5">
         <div class="flex flex-wrap items-start justify-between gap-3">
@@ -200,6 +218,9 @@
             <span :class="lastPush.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'">
               {{ t('settings.statusPush.lastPushSummary', { sent: lastPush.sent, failed: lastPush.failed }) }}
             </span>
+            <span v-if="lastPush.mock" class="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700 dark:bg-amber-900/20 dark:text-amber-300">
+              {{ t('settings.statusPush.lastPushMock') }}
+            </span>
           </div>
           <p v-if="lastPush.error" class="whitespace-pre-wrap break-all rounded-lg bg-red-50 px-2.5 py-2 font-mono text-red-600 dark:bg-red-900/20 dark:text-red-300">
             {{ t('settings.statusPush.lastPushError') }}: {{ lastPush.error }}
@@ -260,7 +281,8 @@ function defaultSettings(): StatusPushSettings {
     included_group_ids: [],
     title: t('settings.statusPush.defaultTitle'),
     footer_ok: '',
-    footer_degraded: ''
+    footer_degraded: '',
+    mock_data: false
   }
 }
 
@@ -351,7 +373,8 @@ function clearGroupSelection(): void {
 
 /** 后端 normalize 后的值一律覆盖本地（含 chat_ids 的排序/去重） */
 function applySettings(s: StatusPushSettings): void {
-  settings.value = { ...s, chat_ids: s.chat_ids || [] }
+  // mock_data 兜底成 false：滚动升级期间旧后端的响应里没有这个字段
+  settings.value = { ...s, chat_ids: s.chat_ids || [], mock_data: s.mock_data ?? false }
   chatIdsText.value = (s.chat_ids || []).join('\n')
   if (s.included_group_ids) includedIds.value = [...s.included_group_ids]
 }
@@ -382,7 +405,8 @@ function buildPayload(): StatusPushSettings {
     included_group_ids: sortByGroupOrder(includedIds.value),
     title: settings.value.title.trim(),
     footer_ok: settings.value.footer_ok.trim(),
-    footer_degraded: settings.value.footer_degraded.trim()
+    footer_degraded: settings.value.footer_degraded.trim(),
+    mock_data: settings.value.mock_data
   }
 }
 
@@ -433,7 +457,8 @@ async function loadPreview(): Promise<void> {
     // 传表单当前值（可能还没保存）：预览必须与眼前的下拉/勾选一致
     const blob = await settingsApi.statusPushPreview({
       windowMinutes: settings.value.window_minutes,
-      includedGroupIds: includedIds.value
+      includedGroupIds: includedIds.value,
+      mockData: settings.value.mock_data
     })
     // 先释放上一张：反复点预览会不断产生 blob URL，不撤销就泄漏到页面关闭
     revokePreview()
