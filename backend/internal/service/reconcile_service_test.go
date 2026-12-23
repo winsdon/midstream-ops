@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -277,5 +278,64 @@ func TestReconcileServiceOldRecharge(t *testing.T) {
 	view, _ = f.svc.View(ctx, f.p.ID)
 	if rv := view.Recharges[0]; rv.Recharge.Arrival == nil || rv.Status != RechargeStatusShort || !near(rv.Shortfall, 200) || rv.Stats.Total == 0 {
 		t.Errorf("改金额后应重新识别为少到 200 并重新对账: %s %v %+v", rv.Status, rv.Shortfall, rv.Stats)
+	}
+}
+
+// 确认只对异常记录有意义：不明扣减、未登记入账可确认；正常 / 数据中断的记录拒绝，跨站点的当作不存在。
+func TestAckCheckOnlyAnomalies(t *testing.T) {
+	at := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	f := newReconcileFixture(t, at.Add(24*time.Hour))
+	ctx := context.Background()
+	r, err := f.recharges.CreateRecharge(ctx, f.p.ID, repository.RechargeParams{PaidCNY: 100, CreditedExpected: 1000, OccurredAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(h int, status string, change float64) repository.RechargeCheck {
+		cp := at.Add(time.Duration(h) * time.Hour)
+		return repository.RechargeCheck{CheckpointAt: cp, SnapshotID: int64(h), SnapshotAt: cp, Theoretical: 900, Actual: 900 + change,
+			Diff: change, PeriodChange: change, Status: status}
+	}
+	if err := f.recharges.InsertChecks(ctx, r.ID, r.UpdatedAt, []repository.RechargeCheck{
+		mk(3, repository.CheckStatusOK, 0), mk(6, repository.CheckStatusUnrecordedCredit, 50),
+		mk(9, repository.CheckStatusDeduction, -20), mk(12, repository.CheckStatusGap, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checks, err := f.svc.Checks(ctx, f.p.ID, r.ID, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range checks {
+		err := f.svc.AckCheck(ctx, f.p.ID, c.ID, "备注")
+		ackable := c.Status == repository.CheckStatusUnrecordedCredit || c.Status == repository.CheckStatusDeduction
+		if ackable && err != nil {
+			t.Errorf("%s 应可确认: %v", c.Status, err)
+		}
+		if !ackable && !errors.Is(err, ErrCheckNotAckable) {
+			t.Errorf("%s 不应可确认, got %v", c.Status, err)
+		}
+		if err := f.svc.AckCheck(ctx, f.p.ID+999, c.ID, ""); !errors.Is(err, repository.ErrNotFound) {
+			t.Errorf("跨站点确认应返回 ErrNotFound, got %v", err)
+		}
+	}
+	// 重复确认不覆盖第一次写的备注
+	checks, _ = f.svc.Checks(ctx, f.p.ID, r.ID, 50)
+	for _, c := range checks {
+		if c.Status != repository.CheckStatusUnrecordedCredit {
+			continue
+		}
+		if err := f.svc.AckCheck(ctx, f.p.ID, c.ID, ""); err != nil {
+			t.Fatalf("重复确认应幂等成功: %v", err)
+		}
+		if again, _ := f.recharges.GetCheck(ctx, c.ID); !again.Acked || again.Note != "备注" {
+			t.Errorf("重复确认后 = acked %v note %q", again.Acked, again.Note)
+		}
+	}
+	view, err := f.svc.View(ctx, f.p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := view.Recharges[0].Stats; s.OpenUnrecorded != 0 || s.OpenDeductions != 0 || !near(s.UnrecordedCredit, 50) {
+		t.Errorf("确认后汇总 = %+v", s)
 	}
 }

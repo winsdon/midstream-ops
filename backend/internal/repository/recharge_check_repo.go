@@ -40,6 +40,7 @@ type RechargeCheckStats struct {
 	OpenDeductions   int     // 未确认的不明扣减次数
 	DeductionTotal   float64 // 不明扣减合计（正数）
 	UnrecordedCredit float64 // 未登记入账合计
+	OpenUnrecorded   int     // 未确认入账的未登记入账次数
 }
 
 const checkCols = `c.id, c.recharge_id, r.provider_id, c.checkpoint_at, c.snapshot_id, c.snapshot_at, c.theoretical_balance,
@@ -129,9 +130,10 @@ func (r *RechargeRepo) CheckStatsByRecharge(ctx context.Context, providerID int6
 		SELECT c.recharge_id, COUNT(*),
 			COUNT(*) FILTER (WHERE c.status = ? AND NOT c.acked),
 			COALESCE(SUM(-c.period_change) FILTER (WHERE c.status = ?), 0),
-			COALESCE(SUM(c.period_change) FILTER (WHERE c.status = ?), 0)
+			COALESCE(SUM(c.period_change) FILTER (WHERE c.status = ?), 0),
+			COUNT(*) FILTER (WHERE c.status = ? AND NOT c.acked)
 		`+checkFrom+` WHERE r.provider_id = ? GROUP BY c.recharge_id`,
-		CheckStatusDeduction, CheckStatusDeduction, CheckStatusUnrecordedCredit, providerID)
+		CheckStatusDeduction, CheckStatusDeduction, CheckStatusUnrecordedCredit, CheckStatusUnrecordedCredit, providerID)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +142,7 @@ func (r *RechargeRepo) CheckStatsByRecharge(ctx context.Context, providerID int6
 	for rows.Next() {
 		var id int64
 		var s RechargeCheckStats
-		if err := rows.Scan(&id, &s.Total, &s.OpenDeductions, &s.DeductionTotal, &s.UnrecordedCredit); err != nil {
+		if err := rows.Scan(&id, &s.Total, &s.OpenDeductions, &s.DeductionTotal, &s.UnrecordedCredit, &s.OpenUnrecorded); err != nil {
 			return nil, err
 		}
 		out[id] = s
@@ -194,7 +196,7 @@ func (r *RechargeRepo) GetCheck(ctx context.Context, id int64) (*RechargeCheck, 
 	return c, err
 }
 
-// AckCheck 确认一条对账记录（附备注）。
+// AckCheck 确认一条对账记录（附备注）：不明扣减 = 已核实，未登记入账 = 确认入账。
 func (r *RechargeRepo) AckCheck(ctx context.Context, id int64, note string) error {
 	res, err := r.db.ExecContext(ctx, `UPDATE upstream_recharge_checks SET acked = TRUE, note = ? WHERE id = ?`, note, id)
 	return affectedOne(res, err)

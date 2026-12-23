@@ -63,6 +63,7 @@ type rechargeDTO struct {
 	OpenDeductions   int     `json:"open_deductions"`
 	DeductionTotal   float64 `json:"deduction_total"`
 	UnrecordedCredit float64 `json:"unrecorded_credit"`
+	OpenUnrecorded   int     `json:"open_unrecorded"` // 待确认入账的未登记入账次数
 }
 
 // checkDTO 一次对账。
@@ -91,12 +92,17 @@ type reconcileSummaryDTO struct {
 	DeductionTotal   float64 `json:"deduction_total"`   // 不明扣减累计（上游单位）
 	ShortfallTotal   float64 `json:"shortfall_total"`   // 到账差额累计（上游单位）
 	UnrecordedCredit float64 `json:"unrecorded_credit"` // 未登记入账累计（上游单位）
+	OpenUnrecorded   int     `json:"open_unrecorded"`   // 待确认入账的未登记入账次数（提示，不计入异常）
 }
 
 // respondReconcileErr 统一错误映射。
 func respondReconcileErr(c *gin.Context, err error) {
 	if errors.Is(err, repository.ErrNotFound) {
 		response.NotFound(c, "站点或记录不存在")
+		return
+	}
+	if errors.Is(err, service.ErrCheckNotAckable) {
+		response.BadRequest(c, err.Error())
 		return
 	}
 	response.InternalError(c, err.Error())
@@ -126,6 +132,7 @@ func (h *ReconcileHandler) Get(c *gin.Context) {
 		sum.OpenAnomalies += rv.Stats.OpenDeductions
 		sum.DeductionTotal += rv.Stats.DeductionTotal
 		sum.UnrecordedCredit += rv.Stats.UnrecordedCredit
+		sum.OpenUnrecorded += rv.Stats.OpenUnrecorded
 		if rv.Status == service.RechargeStatusShort || rv.Status == service.RechargeStatusMissing {
 			sum.OpenAnomalies++
 			sum.ShortfallTotal += rv.Shortfall
@@ -144,6 +151,7 @@ func (h *ReconcileHandler) toRechargeDTO(rv service.RechargeView, rate float64) 
 		Status: rv.Status, Shortfall: rv.Shortfall,
 		CheckCount: rv.Stats.Total, OpenDeductions: rv.Stats.OpenDeductions,
 		DeductionTotal: rv.Stats.DeductionTotal, UnrecordedCredit: rv.Stats.UnrecordedCredit,
+		OpenUnrecorded: rv.Stats.OpenUnrecorded,
 	}
 	if r.CreditedExpected > 0 {
 		d.ActualRate = r.PaidCNY / r.CreditedExpected
@@ -279,6 +287,7 @@ func (h *ReconcileHandler) DeleteRecharge(c *gin.Context) {
 }
 
 // AckCheck POST /providers/:id/recharge-checks/:cid/ack {note}
+// 不明扣减 = 已核实；未登记入账 = 确认入账。
 func (h *ReconcileHandler) AckCheck(c *gin.Context) {
 	id, cid, ok := parseIDs(c, "cid")
 	if !ok {

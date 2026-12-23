@@ -1,192 +1,197 @@
 <template>
   <div class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <!-- scope + 供应商筛选 -->
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="flex rounded-lg bg-gray-100 p-0.5 dark:bg-dark-800">
-          <button
-            v-for="s in scopes" :key="s.key"
-            class="rounded-md px-3 py-1.5 text-sm font-medium transition-colors"
-            :class="scope === s.key ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-700 dark:text-primary-300' : 'text-gray-500'"
-            @click="setScope(s.key)"
-          >{{ t(s.label) }}</button>
-        </div>
-        <Select
-          v-if="scope === 'upstream'"
-          v-model="providerId"
-          class="!w-44"
-          :options="providerOptions"
-          @change="load"
-        />
-        <label class="flex items-center gap-1.5 text-sm text-gray-500">
-          <input v-model="includeDeleted" type="checkbox" class="checkbox" @change="load" />
-          {{ t('rates.showDeleted') }}
-        </label>
-      </div>
+      <p class="flex max-w-3xl items-start gap-1.5 text-xs text-gray-500 dark:text-dark-400">
+        <Icon name="infoCircle" size="sm" class="mt-px shrink-0" />
+        <span>{{ t('rates.hint') }}</span>
+      </p>
       <div class="flex items-center gap-2">
-        <input v-model.trim="search" class="input !w-52 !py-1.5 text-sm" :placeholder="t('common.search')" />
-        <button class="btn btn-secondary text-sm" @click="load">{{ t('common.refresh') }}</button>
+        <input v-model.trim="search" class="input !w-56 !py-1.5 text-sm" :placeholder="t('rates.searchPlaceholder')" />
+        <button class="btn btn-secondary text-sm" :disabled="loading" @click="load()">{{ t('common.refresh') }}</button>
       </div>
     </div>
 
-    <!-- 当前倍率列表 -->
+    <!-- 本站分组倍率：每行可展开各供应商对应的上游分组 -->
     <div class="card overflow-hidden">
       <div class="table-wrapper">
         <table class="table">
           <thead>
             <tr>
+              <th class="w-8"></th>
+              <SortableTh sort-key="name" :active-key="sortKey" :order="sortOrder" :label="t('rates.group')" @sort="sortBy" />
               <SortableTh
-                v-if="scope === 'upstream'"
-                sort-key="provider" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
-                :label="t('stats.provider')"
+                class="whitespace-nowrap text-right" align="right"
+                sort-key="rate" :active-key="sortKey" :order="sortOrder" :label="t('rates.currentRate')" @sort="sortBy"
               />
               <SortableTh
-                v-else
-                sort-key="entityType" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
-                :label="t('rate.entityType')"
+                class="whitespace-nowrap text-right" align="right"
+                sort-key="delta" :active-key="sortKey" :order="sortOrder" :label="t('rates.lastChange')" @sort="sortBy"
+              />
+              <SortableTh class="whitespace-nowrap" sort-key="since" :active-key="sortKey" :order="sortOrder" :label="t('rates.effectiveSince')" @sort="sortBy" />
+              <SortableTh
+                class="whitespace-nowrap text-right" align="right"
+                sort-key="suppliers" :active-key="sortKey" :order="sortOrder" :label="t('rates.suppliers')" @sort="sortBy"
               />
               <SortableTh
-                sort-key="entityName" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
-                :label="t('rate.entityName')"
+                class="whitespace-nowrap text-right" align="right"
+                sort-key="cost" :active-key="sortKey" :order="sortOrder" :label="t('rates.costRate')" @sort="sortBy"
               />
               <SortableTh
-                class="text-right" align="right"
-                sort-key="rate" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
-                :label="t('rates.currentRate')"
-              />
-              <SortableTh
-                v-if="scope === 'upstream'"
-                class="text-right" align="right"
-                sort-key="settlementRate" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
-                :label="t('rates.settlementRate')"
-              />
-              <SortableTh
-                class="text-right" align="right"
-                sort-key="prevRate" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
-                :label="t('rates.prevRate')"
-              />
-              <SortableTh
-                class="text-right" align="right"
-                sort-key="delta" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
-                :label="t('rates.delta')"
-              />
-              <SortableTh
-                sort-key="since" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
-                :label="t('rates.effectiveSince')"
-              />
-              <SortableTh
-                sort-key="lastSeen" :active-key="sortKey" :order="sortOrder" @sort="sortBy"
-                :label="t('rates.lastConfirmed')"
+                class="whitespace-nowrap text-right" align="right"
+                sort-key="margin" :active-key="sortKey" :order="sortOrder" :label="t('rates.margin')" @sort="sortBy"
               />
               <th>{{ t('common.actions') }}</th>
             </tr>
           </thead>
           <tbody>
-            <TableState :loading="loading" :empty="!filtered.length" :colspan="scope === 'upstream' ? 9 : 8" icon="trendingUp" />
-            <tr v-for="r in sortedRows" :key="r.id" :class="{ 'opacity-50': r.deleted }">
-              <td v-if="scope === 'upstream'" class="text-gray-600 dark:text-dark-300">{{ providerName(r.provider_id) }}</td>
-              <td v-else>
-                <Badge :variant="r.entity_type === 'group' ? 'primary' : 'purple'">
-                  {{ r.entity_type === 'group' ? t('rate.group') : t('rate.account') }}
-                </Badge>
-              </td>
-              <td class="font-medium text-gray-900 dark:text-white">
-                {{ r.entity_name }}
-                <span v-if="r.deleted" class="ml-1 badge badge-gray !text-[10px]">{{ t('rates.gone') }}</span>
-              </td>
-              <td class="text-right font-semibold">×{{ fmtRate(r.rate) }}</td>
-              <td v-if="scope === 'upstream'" class="text-right">
-                <div v-if="editingRowId === r.id" class="inline-flex items-center justify-end gap-1">
-                  <input
-                    v-model="editingSettlement"
-                    type="number"
-                    step="any"
-                    min="0.0001"
-                    max="10000"
-                    class="input !w-20 !px-2 !py-0.5 text-right text-xs"
-                    :disabled="savingRowId === r.id"
-                    @keydown.enter.prevent="saveSettlement(r)"
-                    @keydown.esc.prevent="cancelEditSettlement"
-                  />
-                  <button
-                    type="button"
-                    class="btn btn-primary !px-2 !py-0.5 text-xs"
-                    :disabled="savingRowId === r.id"
-                    @click="saveSettlement(r)"
-                  >{{ t('common.save') }}</button>
-                  <button
-                    type="button"
-                    class="text-xs text-gray-400 hover:text-gray-600 dark:hover:text-dark-200"
-                    :disabled="savingRowId === r.id"
-                    @click="cancelEditSettlement"
-                  >{{ t('common.cancel') }}</button>
-                </div>
-                <button
-                  v-else
-                  type="button"
-                  class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs transition-colors"
-                  :class="(r.settlement_rate ?? 1) !== 1
-                    ? 'border-amber-300 bg-amber-50 font-semibold text-amber-700 hover:bg-amber-100 dark:border-amber-700/60 dark:bg-amber-900/30 dark:text-amber-300'
-                    : 'border-transparent text-gray-500 hover:border-gray-200 hover:bg-gray-50 hover:text-primary-600 dark:text-dark-400 dark:hover:border-dark-700 dark:hover:bg-dark-800'"
-                  :title="t('rates.settlementRateHint')"
-                  @click="startEditSettlement(r)"
-                >
-                  <span>×{{ fmtRate(r.settlement_rate ?? 1) }}</span>
-                  <Icon name="edit" size="xs" />
-                </button>
-              </td>
-              <td class="text-right text-gray-400">
-                {{ r.prev_rate !== undefined && r.prev_rate !== null ? '×' + fmtRate(r.prev_rate) : '-' }}
-              </td>
-              <td class="text-right">
-                <span v-if="delta(r) !== null" :class="delta(r)! > 0 ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'">
-                  {{ delta(r)! > 0 ? '↑' : '↓' }} {{ Math.abs(delta(r)!).toFixed(1) }}%
-                </span>
-                <span v-else class="text-gray-300 dark:text-dark-600">—</span>
-              </td>
-              <td class="text-xs text-gray-500">
-                {{ r.first_seen_at }}
-                <div class="text-gray-400">{{ t('rates.duration', { d: durationDays(r) }) }}</div>
-              </td>
-              <td class="text-xs text-gray-400">{{ r.last_seen_at }}</td>
-              <td>
-                <button class="text-xs text-gray-500 hover:underline dark:text-dark-400" @click="openHistory(r)">
-                  {{ t('rates.viewHistory') }}
-                </button>
-              </td>
-            </tr>
+            <TableState :loading="loading && !items.length" :empty="!rows.length" :colspan="9" icon="trendingUp" />
+            <template v-for="g in rows" :key="g.group_id">
+              <tr class="cursor-pointer" :class="{ 'opacity-60': g.status !== 'active' }" @click="toggle(g.group_id)">
+                <td class="!pr-0 text-gray-400">
+                  <Icon :name="expanded.has(g.group_id) ? 'chevronDown' : 'chevronRight'" size="sm" />
+                </td>
+                <td>
+                  <span class="font-medium text-gray-900 dark:text-white">{{ g.name }}</span>
+                  <span class="ml-2 badge badge-gray !text-[10px]">{{ platformLabel(g.platform) }}</span>
+                  <span v-if="g.status !== 'active'" class="ml-1 badge badge-warning !text-[10px]">{{ t('rates.inactive') }}</span>
+                </td>
+                <td class="whitespace-nowrap text-right font-semibold">×{{ fmtRate(g.rate) }}</td>
+                <td class="text-right">
+                  <RateDelta :rate="g.rate" :prev="g.prev_rate" />
+                </td>
+                <td class="whitespace-nowrap text-xs text-gray-500">
+                  <template v-if="g.rate_since">
+                    {{ g.rate_since }}
+                    <div class="text-gray-400">{{ t('rates.duration', { d: durationDays(g.rate_since) }) }}</div>
+                  </template>
+                  <span v-else class="text-gray-300 dark:text-dark-600">—</span>
+                </td>
+                <td class="whitespace-nowrap text-right">
+                  <span v-if="g.suppliers.length">{{ t('rates.supplierCount', { n: g.suppliers.length }) }}</span>
+                  <span v-else class="text-gray-400">{{ t('rates.noSuppliers') }}</span>
+                </td>
+                <td class="whitespace-nowrap text-right text-gray-600 dark:text-dark-300">{{ costText(g) }}</td>
+                <td class="whitespace-nowrap text-right">
+                  <span :class="marginTone(g)">{{ marginText(g) }}</span>
+                </td>
+                <td class="whitespace-nowrap" @click.stop>
+                  <button class="text-xs text-gray-500 hover:underline dark:text-dark-400" @click="openLocalHistory(g)">
+                    {{ t('rates.viewHistory') }}
+                  </button>
+                </td>
+              </tr>
+
+              <!-- 各供应商对应的上游分组 -->
+              <tr v-if="expanded.has(g.group_id)" class="!bg-transparent">
+                <td colspan="9" class="bg-gray-50 !p-3 dark:bg-dark-800/50">
+                  <p v-if="!g.suppliers.length" class="px-2 py-3 text-sm text-gray-400">{{ t('rates.noSuppliersHint') }}</p>
+                  <table v-else class="table whitespace-nowrap">
+                    <thead>
+                      <tr>
+                        <th>{{ t('rates.provider') }}</th>
+                        <th>{{ t('rates.upstreamGroup') }}</th>
+                        <th class="text-right">{{ t('rates.upstreamRate') }}</th>
+                        <th class="text-right">{{ t('rates.lastChange') }}</th>
+                        <th class="text-right">{{ t('rates.settlementRate') }}</th>
+                        <th class="text-right">{{ t('rates.rechargeRate') }}</th>
+                        <th class="text-right">{{ t('rates.costRate') }}</th>
+                        <th class="text-right">{{ t('rates.profit') }}</th>
+                        <th class="text-right">{{ t('rates.margin') }}</th>
+                        <th class="text-right">{{ t('rates.accounts') }}</th>
+                        <th>{{ t('common.actions') }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="s in g.suppliers" :key="s.provider_id + '|' + s.upstream_group">
+                        <td class="whitespace-normal text-gray-700 dark:text-dark-200">
+                          {{ s.provider_name }}
+                          <span v-if="s.self_operated" class="ml-1 badge badge-purple !text-[10px]" :title="t('rates.selfOperatedHint')">{{ t('rates.selfOperated') }}</span>
+                        </td>
+                        <td class="whitespace-normal">
+                          <span v-if="s.upstream_group" class="font-medium text-gray-900 dark:text-white">{{ s.upstream_group }}</span>
+                          <span v-else class="text-gray-400" :title="t('rates.unknownGroupHint')">{{ t('rates.unknownGroup') }}</span>
+                          <span v-if="s.deleted" class="ml-1 badge badge-gray !text-[10px]">{{ t('rates.gone') }}</span>
+                        </td>
+                        <td class="text-right font-semibold">
+                          <template v-if="s.upstream_rate !== null">
+                            ×{{ fmtRate(s.upstream_rate) }}
+                            <p
+                              v-if="s.group_rate !== null && s.group_rate !== s.upstream_rate"
+                              class="text-xs font-normal text-gray-400"
+                              :title="t('rates.groupRateHint')"
+                            >{{ t('rates.groupRate', { rate: fmtRate(s.group_rate) }) }}</p>
+                          </template>
+                          <span v-else class="font-normal text-gray-300 dark:text-dark-600">—</span>
+                        </td>
+                        <td class="text-right">
+                          <RateDelta v-if="s.group_rate !== null" :rate="s.group_rate" :prev="s.prev_rate" />
+                          <span v-else class="text-gray-300 dark:text-dark-600">—</span>
+                        </td>
+                        <td class="text-right">
+                          <SettlementRateEditor
+                            v-if="s.upstream_group"
+                            :rate="s.settlement_rate"
+                            :saving="savingKeys.has(supplierKey(s))"
+                            @save="(v, done) => saveSettlement(s, v, done)"
+                          />
+                          <span v-else class="text-gray-300 dark:text-dark-600">—</span>
+                        </td>
+                        <td class="text-right text-gray-500">{{ fmtRate(s.recharge_rate) }}</td>
+                        <td class="text-right">
+                          <span v-if="s.cost_rate !== null">×{{ fmtRate(s.cost_rate) }}</span>
+                          <span v-else class="text-gray-300 dark:text-dark-600">—</span>
+                        </td>
+                        <td class="text-right">
+                          <span v-if="s.profit !== null" :class="profitClass(s.profit)">{{ profitText(s.profit) }}</span>
+                          <span v-else class="text-gray-300 dark:text-dark-600">—</span>
+                        </td>
+                        <td>
+                          <MarginCell :pct="s.margin === null ? null : s.margin * 100" />
+                        </td>
+                        <td class="text-right text-gray-500">{{ s.account_count }}</td>
+                        <td>
+                          <button
+                            v-if="s.history_entity_id"
+                            class="text-xs text-gray-500 hover:underline dark:text-dark-400"
+                            @click="openUpstreamHistory(s)"
+                          >{{ t('rates.viewHistory') }}</button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </td>
+              </tr>
+            </template>
           </tbody>
         </table>
       </div>
     </div>
 
-    <!-- 变更历史弹窗 -->
+    <!-- 倍率调整历史：只列真正调整过的记录 -->
     <BaseDialog :show="showHistory" :title="historyTitle" width="wide" @close="showHistory = false">
       <LoadingState v-if="historyLoading" />
-      <EmptyState v-else-if="!historyItems.length" icon="clock" />
+      <EmptyState v-else-if="!historyItems.length" icon="clock" :title="t('rates.noHistory')" :description="t('rates.noHistoryDesc')" />
       <div v-else class="table-wrapper max-h-96 overflow-y-auto">
+        <p v-if="historyTotal > historyItems.length" class="px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+          {{ t('rates.historyTruncated', { total: historyTotal, n: historyItems.length }) }}
+        </p>
         <table class="table">
           <thead>
             <tr>
-              <th>{{ t('rates.effectiveSince') }}</th>
+              <th>{{ t('rates.changedAt') }}</th>
               <th class="text-right">{{ t('rate.oldRate') }}</th>
               <th class="text-right">{{ t('rate.newRate') }}</th>
               <th class="text-right">{{ t('rates.delta') }}</th>
-              <th>{{ t('rates.lastConfirmed') }}</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="h in historyItems" :key="h.id">
               <td class="text-xs">{{ h.first_seen_at }}</td>
-              <td class="text-right text-gray-400">{{ h.prev_rate !== undefined && h.prev_rate !== null ? '×' + fmtRate(h.prev_rate) : '-' }}</td>
+              <td class="text-right text-gray-400">×{{ fmtRate(h.prev_rate ?? 0) }}</td>
               <td class="text-right font-semibold">×{{ fmtRate(h.rate) }}</td>
               <td class="text-right">
-                <span v-if="delta(h) !== null" :class="delta(h)! > 0 ? 'text-red-600' : 'text-emerald-600'">
-                  {{ delta(h)! > 0 ? '↑' : '↓' }} {{ Math.abs(delta(h)!).toFixed(1) }}%
-                </span>
-                <span v-else class="text-gray-300">{{ t('rates.initial') }}</span>
+                <RateDelta :rate="h.rate" :prev="h.prev_rate" hide-prev />
               </td>
-              <td class="text-xs text-gray-400">{{ h.last_seen_at }}</td>
             </tr>
           </tbody>
         </table>
@@ -201,178 +206,166 @@ import { useI18n } from 'vue-i18n'
 import { providerApi, rateApi } from '@/api'
 import { errorMessage } from '@/api/client'
 import { useAppStore } from '@/stores/app'
+import { usePrivacyMoney } from '@/composables/usePrivacyMoney'
 import { useTableSort } from '@/composables/useTableSort'
-import type { Provider, RateSnapshotItem } from '@/types'
+import { platformLabel } from '@/utils/plazaModel'
+import { MARGIN_TONE, marginBand } from '@/utils/profitMargin'
+import { costRange, deltaPct, durationDays, fmtRange, fmtRate, marginRange, matchesGroup } from '@/utils/rateOverview'
+import type { LocalGroupRate, RateSnapshotItem, SupplierGroupRate } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
-import Badge from '@/components/common/Badge.vue'
 import Icon from '@/components/icons/Icon.vue'
 import TableState from '@/components/common/TableState.vue'
 import SortableTh from '@/components/common/SortableTh.vue'
 import LoadingState from '@/components/common/LoadingState.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
-import Select from '@/components/common/Select.vue'
+import MarginCell from '@/components/stats/MarginCell.vue'
+import RateDelta from '@/components/rates/RateDelta.vue'
+import SettlementRateEditor from '@/components/rates/SettlementRateEditor.vue'
 
 const { t } = useI18n()
 const app = useAppStore()
+const { privacyMode, displayMargin } = usePrivacyMoney()
 
-const scopes = [
-  { key: 'upstream', label: 'rates.scopeUpstream' },
-  { key: 'local', label: 'rates.scopeLocal' }
-] as const
-
-const scope = ref<'upstream' | 'local'>('upstream')
-const providerId = ref(0)
-const includeDeleted = ref(false)
 const search = ref('')
 const loading = ref(false)
-const items = ref<RateSnapshotItem[]>([])
-const providers = ref<Provider[]>([])
+const items = ref<LocalGroupRate[]>([])
+const expanded = ref<Set<number>>(new Set())
 
-const providerOptions = computed(() => [
-  { value: 0, label: t('common.all') },
-  ...providers.value.map((p) => ({ value: p.id, label: p.name }))
-])
-
-const filtered = computed(() => {
-  let list = items.value
-  const q = search.value.toLowerCase()
-  if (q) list = list.filter((r) => r.entity_name.toLowerCase().includes(q))
-  return list
-})
-
-function providerName(id: number): string {
-  return providers.value.find((p) => p.id === id)?.name || '#' + id
-}
-
-function fmtRate(v: number): string {
-  return Number.isInteger(v) ? String(v) : v.toFixed(4).replace(/\.?0+$/, '')
-}
-
-// 涨跌幅（%）：持续展示到下一次变化
-function delta(r: RateSnapshotItem): number | null {
-  if (r.prev_rate === undefined || r.prev_rate === null || r.prev_rate === 0) return null
-  return ((r.rate - r.prev_rate) / r.prev_rate) * 100
-}
-
-function durationDays(r: RateSnapshotItem): number {
-  const first = new Date(r.first_seen_at).getTime()
-  return Math.max(0, Math.floor((Date.now() - first) / 86400000))
-}
+const filtered = computed(() => items.value.filter((g) => matchesGroup(g, search.value)))
 
 /**
- * 表头排序接在 filtered（搜索）之后。
- *
- * prev_rate 在首次快照时为 null，delta 也随之为 null —— sortRows
- * 让这些行在升序降序下都排最后，而不是当 0 处理挤进有涨跌的行之间。
+ * 默认顺序跟随后端（与 sub2api 后台的分组排序一致），点表头才切到本地排序。
+ * 成本 / 利润率按区间下界排：最便宜的进价、最差的利润率最值得先看。
+ * 隐私模式下利润率不参与排序：数字打了码，排出来的先后顺序却还是盈亏排名。
  */
-const { sortKey, sortOrder, sorted: sortedRows, toggle: sortBy } = useTableSort<RateSnapshotItem>(
-  filtered,
-  {
-    provider: (r) => providerName(r.provider_id),
-    entityType: (r) => r.entity_type,
-    entityName: (r) => r.entity_name,
-    rate: (r) => r.rate,
-    settlementRate: (r) => r.settlement_rate ?? 1,
-    prevRate: (r) => r.prev_rate ?? null,
-    delta: (r) => delta(r),
-    since: (r) => r.first_seen_at,
-    lastSeen: (r) => r.last_seen_at
-  }
-)
+const { sortKey, sortOrder, sorted: rows, toggle: sortBy } = useTableSort<LocalGroupRate>(filtered, {
+  name: (g) => g.name,
+  rate: (g) => g.rate,
+  delta: (g) => deltaPct(g.rate, g.prev_rate),
+  since: (g) => g.rate_since,
+  suppliers: (g) => g.suppliers.length,
+  cost: (g) => costRange(g)?.min ?? null,
+  margin: (g) => (privacyMode.value ? null : marginRange(g)?.min ?? null)
+})
 
-const editingRowId = ref<number | null>(null)
-const editingSettlement = ref('1')
-const savingRowId = ref<number | null>(null)
-
-function startEditSettlement(r: RateSnapshotItem) {
-  editingRowId.value = r.id
-  editingSettlement.value = fmtRate(r.settlement_rate ?? 1)
+function toggle(id: number) {
+  const next = new Set(expanded.value)
+  if (!next.delete(id)) next.add(id)
+  expanded.value = next
 }
 
-function cancelEditSettlement() {
-  editingRowId.value = null
+function costText(g: LocalGroupRate): string {
+  return fmtRange(costRange(g), (v) => '×' + fmtRate(v))
 }
 
-async function saveSettlement(r: RateSnapshotItem) {
-  const num = Number(editingSettlement.value)
-  if (!Number.isFinite(num) || num <= 0 || num > 10000) {
-    app.showError(t('provider.settlementRateInvalid'))
-    return
-  }
-  savingRowId.value = r.id
+// 利润率与利润是财务数据：隐私模式下打码且不着色
+function marginText(g: LocalGroupRate): string {
+  const range = marginRange(g)
+  if (!range) return '-'
+  return privacyMode.value ? displayMargin(range.min) : fmtRange(range, (v) => displayMargin(v))
+}
+
+// 区间按最差的一端着色：只要有一家亏损就该标红
+function marginTone(g: LocalGroupRate): string {
+  if (privacyMode.value) return ''
+  return MARGIN_TONE[marginBand(marginRange(g)?.min)]
+}
+
+function profitText(v: number): string {
+  if (privacyMode.value) return '****'
+  return (v > 0 ? '+' : '') + fmtRate(v)
+}
+
+function profitClass(v: number): string {
+  if (privacyMode.value) return ''
+  if (v < 0) return 'font-semibold text-red-600 dark:text-red-400'
+  return v > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-gray-500'
+}
+
+// 只认最后一次发出的请求：连续保存两个结算倍率时，先发后到的响应不能把新数据盖回旧的
+let loadSeq = 0
+
+async function load(silent = false) {
+  const seq = ++loadSeq
+  if (!silent) loading.value = true
   try {
-    const res = await providerApi.saveGroupSettlement(r.provider_id, r.entity_name, num)
-    items.value = items.value.map((item) =>
-      item.provider_id === r.provider_id && item.entity_name === r.entity_name
-        ? { ...item, settlement_rate: res.settlement_rate }
-        : item
-    )
-    editingRowId.value = null
-    app.showSuccess(t('provider.settlementRateSaved', { group: r.entity_name, rate: fmtRate(res.settlement_rate) }))
+    const res = await rateApi.groups()
+    if (seq === loadSeq) items.value = res.items
+  } catch (e) {
+    if (seq === loadSeq) app.showError(errorMessage(e))
+  } finally {
+    // 静默重载不碰 loading：它可能与一次手动刷新并行，提前收起转圈会让人以为刷新已完成
+    if (!silent) loading.value = false
+  }
+}
+
+// 结算倍率（跑付结算覆盖）：保存后成本与利润由后端重算，静默重载即可。
+// 用集合记保存中的行：两行先后保存时，先完成的不能把后一行的「保存中」提前解除
+const savingKeys = ref<Set<string>>(new Set())
+
+function setSaving(key: string, on: boolean) {
+  const next = new Set(savingKeys.value)
+  if (on) next.add(key)
+  else next.delete(key)
+  savingKeys.value = next
+}
+
+function supplierKey(s: SupplierGroupRate): string {
+  return s.provider_id + '|' + s.upstream_group
+}
+
+async function saveSettlement(s: SupplierGroupRate, value: number, done: () => void) {
+  const key = supplierKey(s)
+  setSaving(key, true)
+  try {
+    const res = await providerApi.saveGroupSettlement(s.provider_id, s.upstream_group, value)
+    app.showSuccess(t('provider.settlementRateSaved', { group: s.upstream_group, rate: fmtRate(res.settlement_rate) }))
+    done()
+    await load(true)
   } catch (e) {
     app.showError(errorMessage(e))
   } finally {
-    savingRowId.value = null
+    setSaving(key, false)
   }
 }
 
-function setScope(s: 'upstream' | 'local') {
-  scope.value = s
-  providerId.value = 0
-  load()
-}
-
-async function load() {
-  loading.value = true
-  try {
-    const res = await rateApi.current({
-      scope: scope.value,
-      provider_id: scope.value === 'upstream' && providerId.value > 0 ? providerId.value : undefined,
-      include_deleted: includeDeleted.value
-    })
-    items.value = res.items
-  } catch (e) {
-    app.showError(errorMessage(e))
-  } finally {
-    loading.value = false
-  }
-}
-
-// 变更历史弹窗
+// 调整历史弹窗
 const showHistory = ref(false)
 const historyLoading = ref(false)
 const historyItems = ref<RateSnapshotItem[]>([])
+const historyTotal = ref(0)
 const historyTitle = ref('')
+const HISTORY_PAGE_SIZE = 100
+// 连续点开两个分组的历史时只认后一次：否则标题是 B、内容却是晚到的 A
+let historySeq = 0
 
-async function openHistory(r: RateSnapshotItem) {
-  historyTitle.value = r.entity_name + ' · ' + t('rates.historyTitle')
+async function openHistory(title: string, params: { scope: string; provider_id?: number; entity_id: string }) {
+  const seq = ++historySeq
+  historyTitle.value = title + ' · ' + t('rates.historyTitle')
   showHistory.value = true
   historyLoading.value = true
   historyItems.value = []
+  historyTotal.value = 0
   try {
-    const res = await rateApi.history({
-      scope: r.scope,
-      provider_id: r.provider_id > 0 ? r.provider_id : undefined,
-      entity_type: r.entity_type,
-      entity_id: r.entity_id,
-      page: 1,
-      page_size: 100
-    })
-    historyItems.value = res.items as unknown as RateSnapshotItem[]
+    const res = await rateApi.history({ ...params, entity_type: 'group', changes_only: true, page: 1, page_size: HISTORY_PAGE_SIZE })
+    if (seq !== historySeq) return
+    historyItems.value = res.items
+    historyTotal.value = res.total
   } catch (e) {
-    app.showError(errorMessage(e))
+    if (seq === historySeq) app.showError(errorMessage(e))
   } finally {
-    historyLoading.value = false
+    if (seq === historySeq) historyLoading.value = false
   }
 }
 
-onMounted(async () => {
-  try {
-    const res = await providerApi.list(1, 100)
-    providers.value = res.items
-  } catch {
-    // 供应商列表仅用于筛选下拉，失败不阻断
-  }
-  await load()
-})
+function openLocalHistory(g: LocalGroupRate) {
+  openHistory(g.name, { scope: 'local', entity_id: String(g.group_id) })
+}
+
+function openUpstreamHistory(s: SupplierGroupRate) {
+  // 实体 id 由后端从快照带出：它是上游的原始分组名，可能与展示用的（去过首尾空白的）分组名不完全相同
+  openHistory(`${s.provider_name} / ${s.upstream_group}`, { scope: 'upstream', provider_id: s.provider_id, entity_id: s.history_entity_id })
+}
+
+onMounted(() => load())
 </script>

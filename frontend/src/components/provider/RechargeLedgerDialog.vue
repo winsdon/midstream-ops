@@ -120,6 +120,9 @@
                   <span v-if="r.open_deductions > 0" class="mt-1 block font-semibold text-red-600 dark:text-red-400">
                     {{ t('reconcile.openDeductions', { n: r.open_deductions, amount: displayMoney(r.deduction_total) }) }}
                   </span>
+                  <span v-if="r.open_unrecorded > 0" class="mt-1 block text-amber-600 dark:text-amber-400">
+                    {{ t('reconcile.openUnrecorded', { n: r.open_unrecorded }) }}
+                  </span>
                 </td>
                 <td class="max-w-[180px] truncate text-sm" :title="r.note">{{ r.note || '-' }}</td>
                 <td class="whitespace-nowrap">
@@ -157,15 +160,15 @@
                         </td>
                         <td class="whitespace-nowrap text-xs">
                           <Badge :variant="checkStatusVariant(c.status)">{{ t(`reconcile.checkStatuses.${c.status}`) }}</Badge>
-                          <span v-if="c.status === 'deduction' && c.acked" class="ml-1 text-gray-400">{{ t('reconcile.acked') }}</span>
+                          <span v-if="isAckable(c.status) && c.acked" class="ml-1 text-gray-400">{{ t(ackText(c.status).done) }}</span>
                           <p v-if="c.note" class="mt-1 max-w-[180px] truncate text-gray-500" :title="c.note">{{ c.note }}</p>
                         </td>
                         <td>
                           <button
-                            v-if="c.status === 'deduction' && !c.acked"
-                            class="rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700"
+                            v-if="isAckable(c.status) && !c.acked"
+                            class="whitespace-nowrap rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700"
                             @click="openAck(c)"
-                          >{{ t('reconcile.ack') }}</button>
+                          >{{ t(ackText(c.status).action) }}</button>
                         </td>
                       </tr>
                     </tbody>
@@ -188,12 +191,12 @@
     />
     <ConfirmDialog
       :show="!!ackTarget"
-      :title="t('reconcile.ackTitle')"
-      :message="t('reconcile.ackMessage')"
+      :title="t(ackDialog.title)"
+      :message="t(ackDialog.message, { amount: displayMoney(ackTarget?.period_change ?? 0) })"
       @confirm="doAck"
       @cancel="ackTarget = null"
     >
-      <input v-model.trim="ackNote" class="input" maxlength="500" :placeholder="t('reconcile.ackPlaceholder')" />
+      <input v-model.trim="ackNote" class="input" maxlength="500" :placeholder="t(ackDialog.placeholder)" />
     </ConfirmDialog>
   </BaseDialog>
 </template>
@@ -211,8 +214,10 @@ import TableState from '@/components/common/TableState.vue'
 import Badge from '@/components/common/Badge.vue'
 import Icon from '@/components/icons/Icon.vue'
 import {
+  ackText,
   checkStatusVariant,
   expectedFromPaid,
+  isAckable,
   isoToLocalInput,
   localInputToRFC3339,
   rechargeStatusVariant,
@@ -268,9 +273,19 @@ const summaryCards = computed(() => {
     { key: 'openAnomalies', main: String(s?.open_anomalies ?? 0), sub: '', alert: (s?.open_anomalies ?? 0) > 0 },
     { key: 'deduction', main: displayMoney(s?.deduction_total ?? 0), sub: cny(s?.deduction_total ?? 0), alert: (s?.deduction_total ?? 0) > 0 },
     { key: 'shortfall', main: displayMoney(s?.shortfall_total ?? 0), sub: cny(s?.shortfall_total ?? 0), alert: (s?.shortfall_total ?? 0) > 0 },
-    { key: 'unrecorded', main: displayMoney(s?.unrecorded_credit ?? 0), sub: cny(s?.unrecorded_credit ?? 0), alert: false }
+    {
+      key: 'unrecorded',
+      main: displayMoney(s?.unrecorded_credit ?? 0),
+      sub: [cny(s?.unrecorded_credit ?? 0), (s?.open_unrecorded ?? 0) > 0 ? t('reconcile.openUnrecorded', { n: s?.open_unrecorded }) : '']
+        .filter(Boolean)
+        .join(' · '),
+      alert: false
+    }
   ]
 })
+
+// 确认弹窗文案随记录类型切换：不明扣减 = 确认扣减，未登记入账 = 确认入账
+const ackDialog = computed(() => ackText(ackTarget.value?.status ?? 'deduction'))
 
 // recharges 按充值时间倒序（最新在上）；若更晚的充值与当前行共享同一到账时刻，
 // 说明它们落在同一个同步断档内合并到账，后续定期对账由同批最后一笔接替。

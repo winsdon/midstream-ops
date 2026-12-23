@@ -153,14 +153,89 @@ func TestSnapshotLifecycle(t *testing.T) {
 		t.Fatal("标删后 deleted 应为 true")
 	}
 	// CurrentList 默认过滤已删除
-	list, err := repo.CurrentList(ctx, "local", nil, false)
+	list, err := repo.CurrentList(ctx, CurrentFilter{Scope: "local"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(list) != 0 {
 		t.Fatalf("CurrentList 应过滤已删除行，实际返回 %d 行", len(list))
 	}
-	if list, err = repo.CurrentList(ctx, "local", nil, true); err != nil || len(list) != 1 {
+	if list, err = repo.CurrentList(ctx, CurrentFilter{Scope: "local", IncludeDeleted: true}); err != nil || len(list) != 1 {
 		t.Fatalf("include_deleted 应返回 1 行，实际 %d 行 err=%v", len(list), err)
+	}
+}
+
+// TestHistoryChangesOnly 历史只看真正的调整：首次建档、原价复活都不算，total 同口径。
+func TestHistoryChangesOnly(t *testing.T) {
+	repo := newTestRateRepo(t)
+	ctx := context.Background()
+	ins := func(id string, rate float64) {
+		t.Helper()
+		if err := repo.Insert(ctx, "upstream", 7, "group", id, id, rate, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ins("a", 1.0) // 建档
+	ins("a", 1.2) // 调整
+	ins("a", 1.2) // 消失后原价复活：不算调整
+	ins("a", 0.9) // 调整
+	ins("b", 2.0) // 另一个实体只有建档
+
+	all, total, err := repo.History(ctx, SnapshotFilter{Scope: "upstream", PageSize: 100})
+	if err != nil || total != 5 || len(all) != 5 {
+		t.Fatalf("全量历史 = %d 行 total=%d err=%v", len(all), total, err)
+	}
+	changes, total, err := repo.History(ctx, SnapshotFilter{Scope: "upstream", ChangesOnly: true, PageSize: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || len(changes) != 2 {
+		t.Fatalf("调整记录应为 2 条，实际 %d 条 total=%d", len(changes), total)
+	}
+	// 倒序：0.9（上次 1.2）、1.2（上次 1.0）。上次倍率取相邻快照，不是上一条调整
+	if changes[0].Rate != 0.9 || *changes[0].PrevRate != 1.2 || changes[1].Rate != 1.2 || *changes[1].PrevRate != 1.0 {
+		t.Errorf("调整记录 = %v(%v) / %v(%v)", changes[0].Rate, *changes[0].PrevRate, changes[1].Rate, *changes[1].PrevRate)
+	}
+	// 分页也按过滤后的结果算
+	page2, total, err := repo.History(ctx, SnapshotFilter{Scope: "upstream", ChangesOnly: true, Page: 2, PageSize: 1})
+	if err != nil || total != 2 || len(page2) != 1 || page2[0].Rate != 1.2 {
+		t.Errorf("第 2 页 = %+v total=%d err=%v", page2, total, err)
+	}
+	if none, total, _ := repo.History(ctx, SnapshotFilter{Scope: "upstream", EntityID: "b", ChangesOnly: true, PageSize: 100}); total != 0 || len(none) != 0 {
+		t.Errorf("只有建档的实体不应有调整记录: %d 条", len(none))
+	}
+}
+
+// TestCurrentListFilter 按实体类型跨 scope 取当前倍率（分组倍率总览一次取本站 + 上游分组）。
+func TestCurrentListFilter(t *testing.T) {
+	repo := newTestRateRepo(t)
+	ctx := context.Background()
+	for _, r := range []struct {
+		scope      string
+		provider   int64
+		entityType string
+		id         string
+		rate       float64
+	}{
+		{"local", 0, "group", "1", 1.0}, {"local", 0, "group", "1", 1.5},
+		{"local", 0, "account", "9", 2.0},
+		{"upstream", 7, "group", "vip", 0.8},
+	} {
+		if err := repo.Insert(ctx, r.scope, r.provider, r.entityType, r.id, r.id, r.rate, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := repo.CurrentList(ctx, CurrentFilter{EntityType: "group", IncludeDeleted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("应返回本站 + 上游各 1 个分组，实际 %d 行", len(list))
+	}
+	if l := list[0]; l.Scope != "local" || l.Rate != 1.5 || l.PrevRate == nil || *l.PrevRate != 1.0 {
+		t.Errorf("本站分组当前行 = %+v", l)
+	}
+	if u := list[1]; u.Scope != "upstream" || u.ProviderID != 7 || u.PrevRate != nil {
+		t.Errorf("上游分组当前行 = %+v", u)
 	}
 }

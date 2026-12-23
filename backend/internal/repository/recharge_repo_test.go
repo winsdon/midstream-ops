@@ -132,8 +132,17 @@ func TestRechargeRepoChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := stats[r.ID]; s.Total != 4 || s.OpenDeductions != 2 || s.DeductionTotal != 25 || s.UnrecordedCredit != 6700 {
+	if s := stats[r.ID]; s.Total != 4 || s.OpenDeductions != 2 || s.DeductionTotal != 25 || s.UnrecordedCredit != 6700 || s.OpenUnrecorded != 1 {
 		t.Errorf("汇总 = %+v", s)
+	}
+	// 未登记入账确认入账后不再计入待确认，累计金额保留
+	credit := mustCheckByStatus(t, repo, r.ID, CheckStatusUnrecordedCredit)
+	if err := repo.AckCheck(ctx, credit.ID, "上游补偿"); err != nil {
+		t.Fatal(err)
+	}
+	stats, _ = repo.CheckStatsByRecharge(ctx, p.ID)
+	if s := stats[r.ID]; s.OpenUnrecorded != 0 || s.UnrecordedCredit != 6700 || s.OpenDeductions != 2 {
+		t.Errorf("确认入账后汇总 = %+v", s)
 	}
 
 	deds, err := repo.UnnotifiedDeductions(ctx, p.ID, at.Add(10*time.Hour))
@@ -175,4 +184,20 @@ func TestRechargeRepoChecks(t *testing.T) {
 	if left, _ := repo.ListChecks(ctx, r.ID, 10); len(left) != 2 {
 		t.Errorf("台阶后的对账应删除，剩 %d 条（want 2）", len(left))
 	}
+}
+
+// mustCheckByStatus 取一笔充值下指定状态的第一条对账记录。
+func mustCheckByStatus(t *testing.T, repo *RechargeRepo, rechargeID int64, status string) RechargeCheck {
+	t.Helper()
+	list, err := repo.ListChecks(context.Background(), rechargeID, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range list {
+		if c.Status == status {
+			return c
+		}
+	}
+	t.Fatalf("没有状态为 %s 的对账记录", status)
+	return RechargeCheck{}
 }

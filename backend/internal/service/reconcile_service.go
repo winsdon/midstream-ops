@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -387,7 +388,10 @@ func (s *ReconcileService) DeleteRecharge(ctx context.Context, providerID, id in
 	return s.repo.DeleteRecharge(ctx, id)
 }
 
-// AckCheck 确认一条对账记录。
+// ErrCheckNotAckable 对账记录不是异常（正常 / 数据中断），没有可确认的内容。
+var ErrCheckNotAckable = errors.New("该对账记录无需确认")
+
+// AckCheck 确认一条异常对账记录：不明扣减 = 已核实，未登记入账 = 确认入账（校验归属）。
 func (s *ReconcileService) AckCheck(ctx context.Context, providerID, id int64, note string) error {
 	c, err := s.repo.GetCheck(ctx, id)
 	if err != nil {
@@ -395,6 +399,12 @@ func (s *ReconcileService) AckCheck(ctx context.Context, providerID, id int64, n
 	}
 	if c.ProviderID != providerID {
 		return repository.ErrNotFound
+	}
+	if c.Status != repository.CheckStatusDeduction && c.Status != repository.CheckStatusUnrecordedCredit {
+		return ErrCheckNotAckable
+	}
+	if c.Acked {
+		return nil // 已确认：幂等返回，不让重复提交（另一个标签页、重放）覆盖第一次写的备注
 	}
 	return s.repo.AckCheck(ctx, id, note)
 }

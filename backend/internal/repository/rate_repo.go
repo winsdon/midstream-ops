@@ -106,12 +106,19 @@ type SnapshotFilter struct {
 	ProviderID *int64
 	EntityType string
 	EntityID   string
-	Page       int
-	PageSize   int
+	// ChangesOnly 只要真正的调整：有上一次倍率且与之不同。
+	// 首次建档行（无 prev）与「消失后原价复活」的行（prev = rate）都不算调整。
+	ChangesOnly bool
+	Page        int
+	PageSize    int
 }
 
+// rateChangedCond 「这一行是一次真实调整」的判定（配合 LAG 推导出的 prev_rate 使用）。
+// 容差与 service.rateEpsilon 一致。
+const rateChangedCond = `prev_rate IS NOT NULL AND abs(rate - prev_rate) > 1e-9`
+
 // History 分页查询倍率变化历史（新行即变化；LAG 推导 prev_rate）。
-// 只返回「构成变化」的行：每实体首行（prev 为 NULL）也返回，前端可选择过滤。
+// 默认每实体首行（prev 为 NULL）也返回；ChangesOnly 时只返回真实调整，total 同口径。
 func (r *RateRepo) History(ctx context.Context, f SnapshotFilter) ([]*RateSnapshot, int64, error) {
 	where := "1=1"
 	args := []any{}
@@ -132,8 +139,20 @@ func (r *RateRepo) History(ctx context.Context, f SnapshotFilter) ([]*RateSnapsh
 		args = append(args, f.EntityID)
 	}
 
+	// LAG 按实体分区推导上一次倍率。过滤条件必须作用在窗口函数之后：
+	// 先按「有调整」筛行再算 LAG，上一次倍率就会错接到更早的调整上。
+	lagged := `
+		SELECT rs.*, LAG(rate) OVER (
+			PARTITION BY scope, provider_id, entity_type, entity_id ORDER BY first_seen_at, id
+		) AS prev_rate
+		FROM rate_snapshots rs WHERE ` + where
+	outer := "TRUE"
+	if f.ChangesOnly {
+		outer = rateChangedCond
+	}
+
 	var total int64
-	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM rate_snapshots WHERE `+where, args...).Scan(&total); err != nil {
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM (`+lagged+`) AS t WHERE `+outer, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -145,14 +164,9 @@ func (r *RateRepo) History(ctx context.Context, f SnapshotFilter) ([]*RateSnapsh
 	}
 	offset := (f.Page - 1) * f.PageSize
 
-	// LAG 按实体分区推导上一次倍率
 	query := `
-		SELECT id, scope, provider_id, entity_type, entity_id, name, rate, platform, first_seen_at, last_seen_at, deleted, prev_rate FROM (
-			SELECT rs.*, LAG(rate) OVER (
-				PARTITION BY scope, provider_id, entity_type, entity_id ORDER BY first_seen_at, id
-			) AS prev_rate
-			FROM rate_snapshots rs WHERE ` + where + `
-		) AS t ORDER BY first_seen_at DESC, id DESC LIMIT ? OFFSET ?`
+		SELECT id, scope, provider_id, entity_type, entity_id, name, rate, platform, first_seen_at, last_seen_at, deleted, prev_rate
+		FROM (` + lagged + `) AS t WHERE ` + outer + ` ORDER BY first_seen_at DESC, id DESC LIMIT ? OFFSET ?`
 	args = append(args, f.PageSize, offset)
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
@@ -171,17 +185,32 @@ func (r *RateRepo) History(ctx context.Context, f SnapshotFilter) ([]*RateSnapsh
 	return out, total, rows.Err()
 }
 
-// CurrentList 返回 (scope[, provider]) 当前生效的全部倍率（含 prev_rate 与生效时长）。
-// 分组倍率页主列表用。
-func (r *RateRepo) CurrentList(ctx context.Context, scope string, providerID *int64, includeDeleted bool) ([]*RateSnapshot, error) {
-	where := "scope = ?"
-	args := []any{scope}
-	if providerID != nil {
+// CurrentFilter 当前生效倍率的查询过滤（零值字段 = 不限）。
+type CurrentFilter struct {
+	Scope          string // local | upstream | ""（全部）
+	ProviderID     *int64
+	EntityType     string // group | account | ""（全部）
+	IncludeDeleted bool
+}
+
+// CurrentList 返回每个实体当前生效的倍率（含 prev_rate 与生效时长）。
+func (r *RateRepo) CurrentList(ctx context.Context, f CurrentFilter) ([]*RateSnapshot, error) {
+	where := "TRUE"
+	args := []any{}
+	if f.Scope != "" {
+		where += " AND scope = ?"
+		args = append(args, f.Scope)
+	}
+	if f.ProviderID != nil {
 		where += " AND provider_id = ?"
-		args = append(args, *providerID)
+		args = append(args, *f.ProviderID)
+	}
+	if f.EntityType != "" {
+		where += " AND entity_type = ?"
+		args = append(args, f.EntityType)
 	}
 	delCond := ""
-	if !includeDeleted {
+	if !f.IncludeDeleted {
 		delCond = " AND NOT deleted"
 	}
 	// 取每实体最新行 + LAG 推导 prev
@@ -191,7 +220,7 @@ func (r *RateRepo) CurrentList(ctx context.Context, scope string, providerID *in
 				LAG(rate) OVER (PARTITION BY scope, provider_id, entity_type, entity_id ORDER BY first_seen_at, id) AS prev_rate,
 				ROW_NUMBER() OVER (PARTITION BY scope, provider_id, entity_type, entity_id ORDER BY first_seen_at DESC, id DESC) AS rn
 			FROM rate_snapshots rs WHERE ` + where + `
-		) AS t WHERE rn = 1` + delCond + ` ORDER BY provider_id, entity_type, lower(name)`
+		) AS t WHERE rn = 1` + delCond + ` ORDER BY scope, provider_id, entity_type, lower(name)`
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {

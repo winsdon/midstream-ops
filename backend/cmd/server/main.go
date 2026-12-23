@@ -261,6 +261,7 @@ func main() {
 	providerHandler.SetAnomalyCounter(reconcileSvc)
 	rateHandler := handler.NewRateHandler(rateSvc)
 	rateHandler.SetSettlementReader(costRepo)
+	rateHandler.SetOverviewService(service.NewRateOverviewService(pg, rateRepo, providerRepo, costRepo))
 	detectHandler := handler.NewModelDetectHandler(detectSvc)
 	detectHandler.SetModelStore(service.NewDetectModelStore(settingsRepo))
 	handlers := &server.Handlers{

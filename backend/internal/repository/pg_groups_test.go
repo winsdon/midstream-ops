@@ -112,3 +112,39 @@ func TestListGroupsOrdersBySortOrder(t *testing.T) {
 		}
 	})
 }
+
+// TestGroupAccountIDs 分组成员只排除已删除的账号 / 分组，不看启停状态。
+func TestGroupAccountIDs(t *testing.T) {
+	dsn := os.Getenv("MONITOR_TEST_PG_DSN")
+	if dsn == "" {
+		t.Skip("MONITOR_TEST_PG_DSN is required")
+	}
+	ctx := context.Background()
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 1 // TEMP TABLE 只存在于创建它的会话
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(ctx, `
+    CREATE TEMP TABLE groups (id bigint, status text, deleted_at timestamptz);
+    CREATE TEMP TABLE accounts (id bigint, status text, deleted_at timestamptz);
+    CREATE TEMP TABLE account_groups (account_id bigint, group_id bigint);
+    INSERT INTO groups VALUES (10, 'active', NULL), (11, 'disabled', NULL), (12, 'active', now());
+    INSERT INTO accounts VALUES (1, 'active', NULL), (2, 'error', NULL), (3, 'active', now());
+    INSERT INTO account_groups VALUES (2, 10), (1, 10), (3, 10), (1, 11), (1, 12);
+   `); err != nil {
+		t.Fatal(err)
+	}
+	got, err := (&PG{pool: pool}).GroupAccountIDs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || !slices.Equal(got[10], []int64{1, 2}) || !slices.Equal(got[11], []int64{1}) {
+		t.Errorf("分组成员 = %v", got)
+	}
+}

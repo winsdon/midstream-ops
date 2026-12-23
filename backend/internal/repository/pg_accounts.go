@@ -265,6 +265,32 @@ func (p *PG) listRates(ctx context.Context, query string) ([]RateEntity, error) 
 	return out, rows.Err()
 }
 
+// GroupAccountIDs 返回每个未删除分组下的未删除账号（group_id -> []account_id）。
+//
+// 不看账号与分组的启停状态：分组倍率总览要回答的是「这个分组的货从哪几家进」，
+// 临时停用的账号仍然是这个分组的进货渠道。
+func (p *PG) GroupAccountIDs(ctx context.Context) (map[int64][]int64, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT ag.group_id, ag.account_id
+		FROM account_groups ag
+		JOIN groups g   ON g.id = ag.group_id   AND g.deleted_at IS NULL
+		JOIN accounts a ON a.id = ag.account_id AND a.deleted_at IS NULL
+		ORDER BY ag.group_id, ag.account_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64][]int64)
+	for rows.Next() {
+		var groupID, accountID int64
+		if err := rows.Scan(&groupID, &accountID); err != nil {
+			return nil, err
+		}
+		out[groupID] = append(out[groupID], accountID)
+	}
+	return out, rows.Err()
+}
+
 // AccountGroups 返回 account_groups 多对多映射（account_id -> []group_name）。
 func (p *PG) AccountGroups(ctx context.Context) (map[int64][]string, error) {
 	rows, err := p.pool.Query(ctx, `

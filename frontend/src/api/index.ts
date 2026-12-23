@@ -22,6 +22,7 @@ import type {
   Provider,
   ProviderAccount,
   RateSnapshotItem,
+  LocalGroupRate,
   ScanItem,
   URLGroupItem,
   GroupAccountsResult,
@@ -347,6 +348,11 @@ export const rateApi = {
       http.get<ApiResponse<PaginatedData<RateSnapshotItem>>>('/rates/history', {
         params: { ...params, changes_only: params.changes_only ? 'true' : undefined }
       })
+    ),
+  /** 分组倍率页主列表：本站分组 + 各供应商对应的上游分组倍率与利润 */
+  groups: () =>
+    unwrap<{ items: LocalGroupRate[]; total: number }>(
+      http.get<ApiResponse<{ items: LocalGroupRate[]; total: number }>>('/rates/groups')
     ),
   current: (params: { scope: string; provider_id?: number; include_deleted?: boolean }) =>
     unwrap<{ items: RateSnapshotItem[]; total: number }>(

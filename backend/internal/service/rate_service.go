@@ -142,7 +142,7 @@ func (s *RateService) History(ctx context.Context, f repository.SnapshotFilter) 
 	return s.rateRepo.History(ctx, f)
 }
 
-// CurrentList 查询当前生效倍率列表（分组倍率页）。
-func (s *RateService) CurrentList(ctx context.Context, scope string, providerID *int64, includeDeleted bool) ([]*repository.RateSnapshot, error) {
-	return s.rateRepo.CurrentList(ctx, scope, providerID, includeDeleted)
+// CurrentList 查询当前生效倍率列表。
+func (s *RateService) CurrentList(ctx context.Context, f repository.CurrentFilter) ([]*repository.RateSnapshot, error) {
+	return s.rateRepo.CurrentList(ctx, f)
 }

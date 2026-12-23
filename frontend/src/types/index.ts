@@ -98,6 +98,8 @@ export interface UpstreamRecharge {
   open_deductions: number
   deduction_total: number
   unrecorded_credit: number
+  /** 待确认入账的未登记入账次数 */
+  open_unrecorded: number
 }
 
 /** 对账状态：正常 / 不明扣减 / 未登记入账 / 数据中断（重新起算） */
@@ -131,6 +133,8 @@ export interface ReconcileSummary {
   deduction_total: number
   shortfall_total: number
   unrecorded_credit: number
+  /** 待确认入账的未登记入账次数（提示，不计入异常） */
+  open_unrecorded: number
 }
 
 export interface ReconcileResult {
@@ -575,6 +579,48 @@ export interface RateSnapshotItem {
   first_seen_at: string
   last_seen_at: string
   deleted: boolean
+}
+
+/** 本站分组的一个进货渠道：某供应商的某个上游分组（/rates/groups）。 */
+export interface SupplierGroupRate {
+  provider_id: number
+  provider_name: string
+  /** 空串 = 账号已关联该供应商，但不知道走哪个分组 */
+  upstream_group: string
+  /** 实际计费倍率（上游 key 的专属价优先，否则为分组公开倍率）；未知为 null */
+  upstream_rate: number | null
+  /** 分组公开倍率（倍率快照）；快照里没有该分组为 null */
+  group_rate: number | null
+  prev_rate: number | null
+  rate_since: string | null
+  /** 上游已下架该分组 */
+  deleted: boolean
+  /** 查调整历史用的快照实体 id；空串 = 倍率快照里没有这个分组 */
+  history_entity_id: string
+  settlement_rate: number
+  /** 充值倍率：1 上游单位折多少 CNY */
+  recharge_rate: number
+  self_operated: boolean
+  /** 成本倍率 = 上游倍率 × 结算倍率 × 充值倍率；自营站或倍率未知为 null */
+  cost_rate: number | null
+  /** 利润 = 本站倍率 − 成本倍率 */
+  profit: number | null
+  /** 利润率（0~1 比值）= 利润 ÷ 本站倍率 */
+  margin: number | null
+  account_count: number
+}
+
+/** 本站分组当前倍率 + 各进货渠道（/rates/groups）。 */
+export interface LocalGroupRate {
+  group_id: number
+  name: string
+  platform: string
+  status: string
+  rate: number
+  prev_rate: number | null
+  rate_since: string | null
+  account_count: number
+  suppliers: SupplierGroupRate[]
 }
 
 export interface PassiveRow {

@@ -28,6 +28,31 @@ export function checkStatusVariant(status: string): Variant {
   return CHECK_VARIANT[status as RechargeCheckStatus] ?? 'gray'
 }
 
+/** 只有异常记录可确认：不明扣减（已核实）与未登记入账（确认入账）。 */
+export function isAckable(status: string): boolean {
+  return status === 'deduction' || status === 'unrecorded_credit'
+}
+
+/** 确认操作的 i18n key：未登记入账用「确认入账」一套文案，其余沿用扣减确认。 */
+export function ackText(status: string): { action: string; done: string; title: string; message: string; placeholder: string } {
+  if (status === 'unrecorded_credit') {
+    return {
+      action: 'reconcile.ackCredit',
+      done: 'reconcile.ackedCredit',
+      title: 'reconcile.ackCreditTitle',
+      message: 'reconcile.ackCreditMessage',
+      placeholder: 'reconcile.ackCreditPlaceholder'
+    }
+  }
+  return {
+    action: 'reconcile.ack',
+    done: 'reconcile.acked',
+    title: 'reconcile.ackTitle',
+    message: 'reconcile.ackMessage',
+    placeholder: 'reconcile.ackPlaceholder'
+  }
+}
+
 /**
  * 按站点充值倍率推算应到账额度（rate = 1 上游单位折多少元，1 元充 10U 填 0.1）。
  * 只作为表单默认值，用户可改成上游实际承诺的额度。

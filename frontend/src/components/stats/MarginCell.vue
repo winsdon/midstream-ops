@@ -12,7 +12,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { usePrivacyMoney } from '@/composables/usePrivacyMoney'
-import { marginBand, type MarginBand } from '@/utils/profitMargin'
+import { MARGIN_TONE, marginBand, type MarginBand } from '@/utils/profitMargin'
 
 const props = defineProps<{
   /** 百分点；null = 无法计算（收益为 0 / 成本未匹配） */
@@ -21,20 +21,7 @@ const props = defineProps<{
 
 const { privacyMode, displayMargin } = usePrivacyMoney()
 
-/**
- * 必须写完整字面量：Tailwind 扫描源码文本提取类名，拼接出来的会被漏掉。
- *
- * ok 档（10-30%）用中性灰而非绿，沿用 LatencyCell 的反色彩通胀规则 ——
- * 四档里两档给绿色会让绿色泛滥，只有真正高毛利才值得一个正向信号。
- */
-const TONE: Record<MarginBand, string> = {
-  loss: 'font-semibold text-red-600 dark:text-red-400',
-  thin: 'font-semibold text-amber-600 dark:text-amber-400',
-  ok: 'text-gray-700 dark:text-dark-300',
-  good: 'font-semibold text-emerald-600 dark:text-emerald-400',
-  unknown: 'text-gray-400 dark:text-dark-500'
-}
-
+// 必须写完整字面量：Tailwind 扫描源码文本提取类名，拼接出来的会被漏掉（文字着色见 MARGIN_TONE）
 const BAR: Record<MarginBand, string> = {
   loss: 'bg-red-500',
   thin: 'bg-amber-500',
@@ -46,7 +33,7 @@ const BAR: Record<MarginBand, string> = {
 const band = computed(() => marginBand(props.pct))
 
 // 打了码就不能再着色，与 displayMoneyClass 同构
-const toneClass = computed(() => (privacyMode.value ? '' : TONE[band.value]))
+const toneClass = computed(() => (privacyMode.value ? '' : MARGIN_TONE[band.value]))
 
 const barClass = computed(() => BAR[band.value])
 

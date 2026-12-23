@@ -241,6 +241,7 @@ func NewRouter(cfg *config.Config, authSvc *service.AuthService, h *Handlers) *g
 			if h.Rate != nil {
 				auth.GET("/rates/history", h.Rate.History)
 				auth.GET("/rates/current", h.Rate.Current)
+				auth.GET("/rates/groups", h.Rate.Groups)
 			}
 
 			if h.Stability != nil {

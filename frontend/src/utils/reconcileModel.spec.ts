@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
+  ackText,
   checkStatusVariant,
   expectedFromPaid,
+  isAckable,
   localInputToRFC3339,
   isoToLocalInput,
   rechargeStatusVariant,
@@ -23,6 +25,16 @@ describe('reconcileModel', () => {
     expect(checkStatusVariant('unrecorded_credit')).toBe('warning')
     expect(checkStatusVariant('gap')).toBe('gray')
     expect(checkStatusVariant('ok')).toBe('success')
+  })
+
+  it('只有不明扣减和未登记入账可确认，未登记入账走「确认入账」文案', () => {
+    expect(isAckable('deduction')).toBe(true)
+    expect(isAckable('unrecorded_credit')).toBe(true)
+    expect(isAckable('ok')).toBe(false)
+    expect(isAckable('gap')).toBe(false)
+    expect(ackText('unrecorded_credit').action).toBe('reconcile.ackCredit')
+    expect(ackText('unrecorded_credit').done).toBe('reconcile.ackedCredit')
+    expect(ackText('deduction').action).toBe('reconcile.ack')
   })
 
   it('按充值倍率推算应到账：1 元充 10U → 倍率 0.1', () => {
