@@ -1,5 +1,7 @@
 /** 上游 Claude 渠道检测（模型检测页）的类型定义。 */
 
+import type { PelicanAccountState } from '@/types/pelican'
+
 /** 检测项分组。 */
 export type DetectGroup = 'gateway' | 'protocol' | 'identity' | 'capability'
 
@@ -51,6 +53,11 @@ export interface DetectAccount {
   probe_model: string
   /** 本站分组名。空数组表示未分组。 */
   groups: string[]
+  /** 账号当前状态，口径同 sub2api 后台账号列表。 */
+  state?: PelicanAccountState
+  /** 限流中 / 过载 / 临时不可调度的恢复时间。 */
+  state_until?: string
+  error_message?: string
 }
 
 /** 后端下发的场景预设。 */

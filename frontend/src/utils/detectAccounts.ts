@@ -6,6 +6,7 @@
  */
 
 import type { DetectAccount } from '@/types/detect'
+import { sortActiveFirst } from '@/utils/accountState'
 
 /** 未加入任何本站分组的账号归入此哨兵名，展示时再 i18n。恒排最后。 */
 export const UNGROUPED_NAME = '__ungrouped__'
@@ -16,12 +17,15 @@ export interface DetectAccountGroup {
   accounts: DetectAccount[]
 }
 
-/** 按本站分组归拢。命名组按名称排序，未分组沉底。组内保持账号原顺序。 */
+/**
+ * 按本站分组归拢。组内状态正常的账号排最前。
+ * 含正常账号的命名组在前、没有的在后，两段内各按名称排序；未分组沉底。
+ */
 export function groupDetectAccounts(accounts: readonly DetectAccount[]): DetectAccountGroup[] {
   const named = new Map<string, DetectAccount[]>()
   const ungrouped: DetectAccount[] = []
 
-  for (const a of accounts) {
+  for (const a of sortActiveFirst(accounts)) {
     const groups = (a.groups ?? []).map((g) => g.trim()).filter(Boolean)
     if (groups.length === 0) {
       ungrouped.push(a)
@@ -34,7 +38,9 @@ export function groupDetectAccounts(accounts: readonly DetectAccount[]): DetectA
     }
   }
 
-  const names = [...named.keys()].sort((a, b) => a.localeCompare(b, 'zh'))
+  // 组内已是正常优先，看第一个账号即可知道该组有没有正常账号
+  const rank = (name: string) => (named.get(name)?.[0].state === 'active' ? 0 : 1)
+  const names = [...named.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, 'zh'))
   const out: DetectAccountGroup[] = names.map((name) => ({
     name,
     ungrouped: false,

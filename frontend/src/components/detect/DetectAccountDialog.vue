@@ -84,6 +84,7 @@
                 <span class="flex shrink-0 items-center gap-1.5 text-xs text-gray-400">
                   <template v-if="a.provider_name">{{ a.provider_name }}</template>
                   <template v-else>{{ a.base_url || '—' }}</template>
+                  <AccountStateBadge :state="a.state" :until="a.state_until" :error-message="a.error_message" />
                 </span>
               </label>
             </div>
@@ -113,6 +114,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import AccountStateBadge from '@/components/common/AccountStateBadge.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import LoadingState from '@/components/common/LoadingState.vue'

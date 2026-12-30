@@ -37,6 +37,17 @@ describe('groupDetectAccounts', () => {
     expect(groups[2].accounts.map((a) => a.account_id)).toEqual([2])
   })
 
+  it('组内正常账号在前，没有正常账号的组排到后面，未分组仍沉底', () => {
+    const groups = groupDetectAccounts([
+      acc({ account_id: 1, groups: ['a'], state: 'rate_limited' }),
+      acc({ account_id: 2, groups: ['b'], state: 'unschedulable' }),
+      acc({ account_id: 3, groups: ['b'], state: 'active' }),
+      acc({ account_id: 4, state: 'active' })
+    ])
+    expect(groups.map((g) => g.name)).toEqual(['b', 'a', UNGROUPED_NAME])
+    expect(groups[0].accounts.map((a) => a.account_id)).toEqual([3, 2])
+  })
+
   it('空列表返回空，不造一个空的未分组', () => {
     expect(groupDetectAccounts([])).toEqual([])
   })

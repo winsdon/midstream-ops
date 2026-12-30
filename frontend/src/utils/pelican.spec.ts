@@ -156,6 +156,10 @@ describe('pelican account selection', () => {
     // 未选分组时没有可选账号，避免提交出不属于任何分组的账号。
     expect(pelicanAccountsForGroup(accounts, 0)).toEqual([])
   })
+  it('lists active accounts first', () => {
+    const list = [{ ...account(1, 'anthropic'), state: 'error' as const }, { ...account(2, 'anthropic'), state: 'active' as const }]
+    expect(pelicanAccountsForGroup(list, 1).map(item => item.id)).toEqual([2, 1])
+  })
   it('drops accounts that are no longer selectable and de-duplicates', () => {
     expect(pelicanPruneAccountIDs([1, 1, 3, 9], pelicanAccountsForGroup(accounts, 2))).toEqual([1])
   })

@@ -1,4 +1,5 @@
 import { ARTIFACT_PREVIEW_VIEW } from '@/utils/detectArtifact'
+import { sortActiveFirst } from '@/utils/accountState'
 import type { PelicanAccount, PelicanAccountState, PelicanCandy, PelicanProtocol, PelicanRequest, PelicanSource, PelicanTarget } from '@/types/pelican'
 
 /** 默认题目：水墨风鹈鹕骑脚踏车 HTML，与后端 DefaultPelicanPrompt 一致。 */
@@ -198,7 +199,8 @@ export function pelicanToggleNoThinking(prompt: string, enabled: boolean): strin
 /** 归属分组下的可选账号：后端按 account_groups 给出 group_ids，前端只做匹配。 */
 export function pelicanAccountsForGroup(accounts: readonly PelicanAccount[], groupID: number): PelicanAccount[] {
   if (!(groupID > 0)) return []
-  return accounts.filter(account => (account.group_ids ?? []).includes(groupID))
+  // 状态正常的排最前：列表展示与「全选」截断都优先正常账号。
+  return sortActiveFirst(accounts.filter(account => (account.group_ids ?? []).includes(groupID)))
 }
 
 /** 勾选账号归一化：去重，并丢掉当前分组下已不可选的账号（保持勾选顺序）。 */

@@ -88,7 +88,7 @@ func (p *PG) ListProbeCandidates(ctx context.Context) ([]PGAccount, error) {
 	return out, rows.Err()
 }
 
-// PGPelicanAccount 鹈鹕测试可选账号：在 PGAccount 之上带 sub2api 的运行状态字段，
+// PGPelicanAccount 鹈鹕测试与模型检测的可选账号：在 PGAccount 之上带 sub2api 的运行状态字段，
 // 用于在选择账号时显示「正常 / 停用 / 错误 / 限流中 / 不可调度」等状态。
 type PGPelicanAccount struct {
 	PGAccount
@@ -100,7 +100,7 @@ type PGPelicanAccount struct {
 
 // ListPelicanAccounts 返回全部未删除的 api_key 账号（含停用与错误状态）及其运行状态。
 //
-// 与 ListProbeCandidates 不同，这里不限 status='active'：鹈鹕测试拿账号自己的地址与 Key
+// 与 ListProbeCandidates 不同，这里不限 status='active'：鹈鹕测试与模型检测都拿账号自己的地址与 Key
 // 直连上游，管理员要能看到并自行决定是否测试停用或报错的账号。
 func (p *PG) ListPelicanAccounts(ctx context.Context) ([]PGPelicanAccount, error) {
 	rows, err := p.pool.Query(ctx, `

@@ -147,16 +147,22 @@ type DetectAccount struct {
 	ProviderName string   `json:"provider_name"`
 	ProbeModel   string   `json:"probe_model"`
 	Groups       []string `json:"groups"`
+	// State / StateUntil / ErrorMessage 与鹈鹕测试同一口径，见 pelicanAccountState。
+	State        string     `json:"state"`
+	StateUntil   *time.Time `json:"state_until,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
 }
 
 // ListAccounts 列出可检测的 anthropic 账号。
 //
 // 只返回展示字段：密钥永远不出后端，前端提交时只带 account_id。
+// 含停用与错误的账号（带状态，由管理员决定测不测）；与 resolveTargets 同用 ListPelicanAccounts，
+// 保证列出来的都能提交。
 func (s *ModelDetectService) ListAccounts(ctx context.Context) ([]DetectAccount, error) {
 	if s.pg == nil || !s.pg.Available() {
 		return nil, ErrDetectPGUnavailable
 	}
-	accounts, err := s.pg.ListProbeCandidates(ctx)
+	accounts, err := s.pg.ListPelicanAccounts(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -164,6 +170,7 @@ func (s *ModelDetectService) ListAccounts(ctx context.Context) ([]DetectAccount,
 	nameByID, _ := s.providerRepo.NameByID(ctx)
 	groupsByAccount, _ := s.pg.AccountGroups(ctx)
 
+	now := time.Now()
 	out := make([]DetectAccount, 0, len(accounts))
 	for _, a := range accounts {
 		if !strings.EqualFold(a.Platform, "anthropic") || a.APIKey == "" {
@@ -173,9 +180,11 @@ func (s *ModelDetectService) ListAccounts(ctx context.Context) ([]DetectAccount,
 		if groups == nil {
 			groups = []string{}
 		}
+		state, until := pelicanAccountState(a, now)
 		item := DetectAccount{
 			AccountID: a.ID, AccountName: a.Name, Platform: strings.ToLower(a.Platform),
 			BaseURL: strings.TrimRight(a.BaseURL, "/"), Groups: groups,
+			State: state, StateUntil: until, ErrorMessage: strings.TrimSpace(a.ErrorMessage),
 		}
 		if pid := linkMap[a.ID]; pid > 0 {
 			item.ProviderID = pid
@@ -349,7 +358,7 @@ func (s *ModelDetectService) referenceTarget(ctx context.Context, b *repository.
 
 // resolveTargets 把请求里的目标解析成可执行的 Target（含密钥）。
 func (s *ModelDetectService) resolveTargets(ctx context.Context, req DetectRunRequest) ([]modeldetect.Target, error) {
-	var accounts []repository.PGAccount
+	var accounts []repository.PGPelicanAccount
 	needAccounts := false
 	for _, t := range req.Targets {
 		if t.AccountID != nil {
@@ -361,7 +370,7 @@ func (s *ModelDetectService) resolveTargets(ctx context.Context, req DetectRunRe
 		if s.pg == nil || !s.pg.Available() {
 			return nil, ErrDetectPGUnavailable
 		}
-		list, err := s.pg.ListProbeCandidates(ctx)
+		list, err := s.pg.ListPelicanAccounts(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -414,13 +423,13 @@ func (s *ModelDetectService) resolveTargets(ctx context.Context, req DetectRunRe
 	return out, nil
 }
 
-func findAccountByID(list []repository.PGAccount, id int64) (repository.PGAccount, bool) {
+func findAccountByID(list []repository.PGPelicanAccount, id int64) (repository.PGPelicanAccount, bool) {
 	for _, a := range list {
 		if a.ID == id {
 			return a, true
 		}
 	}
-	return repository.PGAccount{}, false
+	return repository.PGPelicanAccount{}, false
 }
 
 // run 所有目标同时入队，检测项竞争同一把闸门。无依赖的项并行，
